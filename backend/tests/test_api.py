@@ -154,9 +154,12 @@ def test_project_branches_requires_configured_repo(client: TestClient) -> None:
     assert response.status_code == 400
 
 
-def test_directory_listing_returns_child_directories_only(client: TestClient, tmp_path: Path) -> None:
+def test_directory_listing_returns_child_directories_only(client: TestClient, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "repo-a").mkdir()
     (tmp_path / "repo-b").mkdir()
+    (tmp_path / ".hidden-repo").mkdir()
+    (tmp_path / "visible-link-to-hidden").symlink_to(tmp_path / ".hidden-repo", target_is_directory=True)
     (tmp_path / "notes.txt").write_text("not a directory")
 
     response = client.get("/filesystem/directories", params={"path": str(tmp_path)})
@@ -164,11 +167,25 @@ def test_directory_listing_returns_child_directories_only(client: TestClient, tm
     assert response.status_code == 200
     payload = response.json()
     assert payload["path"] == str(tmp_path.resolve())
-    assert payload["parent_path"] == str(tmp_path.resolve().parent)
+    assert payload["parent_path"] is None
     assert payload["directories"] == [
         {"name": "repo-a", "path": str((tmp_path / "repo-a").resolve())},
         {"name": "repo-b", "path": str((tmp_path / "repo-b").resolve())},
     ]
+
+
+def test_directory_listing_rejects_paths_outside_home(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    home = tmp_path / "home"
+    outside = tmp_path / "outside"
+    home.mkdir()
+    outside.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    response = client.get("/filesystem/directories", params={"path": str(outside)})
+
+    assert response.status_code == 400
 
 
 def test_directory_listing_defaults_to_home(client: TestClient, tmp_path: Path, monkeypatch) -> None:

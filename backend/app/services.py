@@ -230,11 +230,19 @@ def list_project_branches(project: Project) -> list[str]:
 
 
 def list_filesystem_directories(path: str | None = None) -> DirectoryListingRead:
+    home = Path.home().resolve()
     target = Path(path).expanduser() if path and path.strip() else Path.home()
     try:
         resolved = target.resolve()
     except OSError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+    if not resolved.is_relative_to(home):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Directory must be inside your home folder")
+
+    relative_parts = resolved.relative_to(home).parts
+    if any(part.startswith(".") for part in relative_parts):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Hidden directories are not browsable")
 
     if not resolved.exists():
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Directory does not exist: {resolved}")
@@ -248,13 +256,19 @@ def list_filesystem_directories(path: str | None = None) -> DirectoryListingRead
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Cannot read directory: {exc}") from exc
 
     for child in sorted(children, key=lambda item: item.name.casefold()):
+        if child.name.startswith("."):
+            continue
         try:
-            if child.is_dir():
-                directories.append(DirectoryEntryRead(name=child.name, path=str(child.resolve())))
+            child_path = child.resolve()
+            if not child_path.is_relative_to(home):
+                continue
+            child_relative_parts = child_path.relative_to(home).parts
+            if child.is_dir() and not any(part.startswith(".") for part in child_relative_parts):
+                directories.append(DirectoryEntryRead(name=child.name, path=str(child_path)))
         except OSError:
             continue
 
-    parent = resolved.parent if resolved.parent != resolved else None
+    parent = resolved.parent if resolved != home and resolved.parent.is_relative_to(home) else None
     return DirectoryListingRead(
         path=str(resolved),
         parent_path=str(parent) if parent else None,
