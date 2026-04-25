@@ -6,17 +6,40 @@ from collections.abc import Generator
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 load_dotenv()
 
 DEFAULT_DATABASE_URL = "postgresql+psycopg://postgres@127.0.0.1:5432/kanban"
+DEFAULT_EXPECTED_DATABASE_NAME = "kanban"
 
 
 def get_database_url() -> str:
     return os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL)
+
+
+def expected_database_name() -> str:
+    return os.getenv("EXPECTED_DATABASE_NAME", DEFAULT_EXPECTED_DATABASE_NAME)
+
+
+def validate_database_url(database_url: str) -> None:
+    if not database_url.startswith("postgresql"):
+        return
+    url = make_url(database_url)
+    expected = expected_database_name()
+    if url.database != expected:
+        raise RuntimeError(
+            "Refusing to start because DATABASE_URL points at database "
+            f"{url.database!r}, expected {expected!r}. This app is only allowed to use its own database."
+        )
+
+
+def get_psycopg_database_url(database_url: str | None = None) -> str:
+    url = make_url(database_url or DATABASE_URL)
+    if not url.drivername.startswith("postgresql"):
+        raise RuntimeError("Postgres connection URL requested for a non-Postgres database")
+    return url.set(drivername="postgresql").render_as_string(hide_password=False)
 
 
 def _engine_kwargs(database_url: str) -> dict:
@@ -28,48 +51,12 @@ def _engine_kwargs(database_url: str) -> dict:
     return {"pool_pre_ping": True}
 
 
-def _quote_postgres_identifier(value: str) -> str:
-    return '"' + value.replace('"', '""') + '"'
-
-
-def ensure_database_exists(database_url: str) -> None:
-    if not database_url.startswith("postgresql"):
-        return
-
-    url = make_url(database_url)
-    database_name = url.database
-    if not database_name or database_name in {"postgres", "template1", "template0"}:
-        return
-
-    maintenance_url = url.set(database="postgres")
-    maintenance_engine = create_engine(
-        maintenance_url,
-        future=True,
-        isolation_level="AUTOCOMMIT",
-        pool_pre_ping=True,
-    )
-    try:
-        with maintenance_engine.connect() as conn:
-            exists = conn.scalar(
-                text("select 1 from pg_database where datname = :database_name"),
-                {"database_name": database_name},
-            )
-            if not exists:
-                conn.execute(text(f"CREATE DATABASE {_quote_postgres_identifier(database_name)}"))
-    except OperationalError as exc:
-        raise RuntimeError(
-            "Could not connect to local Postgres. Set DATABASE_URL to a role/database "
-            f"that exists and can create tables. Tried: {database_url}"
-        ) from exc
-    finally:
-        maintenance_engine.dispose()
-
-
 class Base(DeclarativeBase):
     pass
 
 
 DATABASE_URL = get_database_url()
+validate_database_url(DATABASE_URL)
 engine = create_engine(DATABASE_URL, future=True, **_engine_kwargs(DATABASE_URL))
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
@@ -86,8 +73,28 @@ def init_db() -> None:
     # Import models before create_all so SQLAlchemy registers every table.
     from app import models  # noqa: F401
 
-    ensure_database_exists(DATABASE_URL)
     Base.metadata.create_all(bind=engine)
+    apply_safe_schema_updates()
+
+
+def apply_safe_schema_updates() -> None:
+    if not DATABASE_URL.startswith("postgresql"):
+        return
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE work_items ADD COLUMN IF NOT EXISTS workflow_thread_id VARCHAR(120)"))
+        conn.execute(text("ALTER TABLE projects DROP COLUMN IF EXISTS project_type"))
+        conn.execute(text("ALTER TABLE projects DROP COLUMN IF EXISTS worktree_root"))
+        conn.execute(text("ALTER TABLE projects DROP COLUMN IF EXISTS test_command"))
+        conn.execute(text("ALTER TABLE work_items DROP COLUMN IF EXISTS priority"))
+        conn.execute(text("ALTER TABLE work_items DROP COLUMN IF EXISTS sort_order"))
+        conn.execute(text("DROP TABLE IF EXISTS test_runs"))
+        conn.execute(text("DELETE FROM agent_runs WHERE agent_type = 'test_runner'"))
+        conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_work_items_workflow_thread_id "
+                "ON work_items (workflow_thread_id)"
+            )
+        )
 
 
 def reset_db_for_tests() -> None:

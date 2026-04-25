@@ -5,7 +5,7 @@ Local single-user project board built from `agentic_project_board_frd.md`.
 ## What Is Included
 
 - FastAPI backend with SQLAlchemy models for projects, work items, comments, events, runs, findings, decisions, tests, and file changes.
-- Postgres persistence with automatic table creation on backend startup.
+- Postgres persistence with app-database-only safety checks and automatic app table creation on backend startup.
 - React/Vite frontend using the provided Kanban prototype's visual direction.
 - Server-Sent Events for persisted live ticket activity.
 - Git worktree isolation per ticket run.
@@ -33,7 +33,10 @@ Set the database URL if your local credentials differ:
 
 ```bash
 export DATABASE_URL="postgresql+psycopg://postgres@127.0.0.1:5432/kanban"
+export EXPECTED_DATABASE_NAME="kanban"
 ```
+
+The backend refuses to start if `DATABASE_URL` points at any Postgres database other than `EXPECTED_DATABASE_NAME`. It does not create databases or connect to the maintenance `postgres` database.
 
 Run the backend:
 

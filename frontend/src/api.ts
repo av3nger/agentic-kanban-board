@@ -1,6 +1,5 @@
 export const API_BASE = import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000'
 
-export type ProjectType = 'fixed_scope' | 'retainer' | 'internal' | 'maintenance' | 'research'
 export type WorkItemStatus =
   | 'backlog'
   | 'planning'
@@ -10,10 +9,9 @@ export type WorkItemStatus =
   | 'human_review'
   | 'done'
   | 'blocked'
-export type Priority = 'low' | 'medium' | 'high' | 'critical'
 export type CommentAuthorType = 'human' | 'agent' | 'system'
 export type EventSeverity = 'info' | 'warning' | 'error' | 'success'
-export type AgentType = 'claude' | 'codex' | 'test_runner' | 'system'
+export type AgentType = 'claude' | 'codex' | 'system'
 export type AgentRunStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
 export type FindingSeverity = 'low' | 'medium' | 'high' | 'critical'
 export type FindingStatus = 'open' | 'resolved' | 'dismissed'
@@ -25,18 +23,14 @@ export type DecisionType =
   | 'unresolved_question'
   | 'human_override'
 export type DecisionSource = 'planning' | 'claude' | 'codex' | 'human' | 'system'
-export type TestRunStatus = 'running' | 'passed' | 'failed' | 'skipped'
 export type FileChangeType = 'added' | 'modified' | 'deleted' | 'renamed'
 
 export interface Project {
   id: number
   name: string
   description: string | null
-  project_type: ProjectType
   repo_path: string | null
   base_branch: string | null
-  test_command: string | null
-  worktree_root: string | null
   created_at: string
   updated_at: string
 }
@@ -54,7 +48,6 @@ export interface WorkItem {
   title: string
   description: string | null
   status: WorkItemStatus
-  priority: Priority
   execution_brief: string | null
   brief_approved_at: string | null
   current_agent_status: string | null
@@ -63,13 +56,32 @@ export interface WorkItem {
   max_review_rounds: number
   branch_name: string | null
   worktree_path: string | null
-  sort_order: number
   created_at: string
   updated_at: string
   comment_count: number
   review_finding_count: number
   blocking_decision_count: number
   open_blocking_finding_count: number
+  pending_human_input: PendingHumanInput | null
+}
+
+export interface PendingHumanInput {
+  id: number
+  type: string
+  questions: string[]
+  payload_json: Record<string, unknown> | null
+  created_at: string
+}
+
+export interface DirectoryEntry {
+  name: string
+  path: string
+}
+
+export interface DirectoryListing {
+  path: string
+  parent_path: string | null
+  directories: DirectoryEntry[]
 }
 
 export interface TicketComment {
@@ -135,21 +147,6 @@ export interface AgentDecision {
   updated_at: string
 }
 
-export interface TestRun {
-  id: number
-  work_item_id: number
-  agent_run_id: number | null
-  command: string
-  status: TestRunStatus
-  stdout: string | null
-  stderr: string | null
-  exit_code: number | null
-  started_at: string | null
-  completed_at: string | null
-  created_at: string
-  updated_at: string
-}
-
 export interface FileChange {
   id: number
   work_item_id: number
@@ -191,10 +188,15 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  listDirectories: (path?: string | null) => {
+    const query = path ? `?path=${encodeURIComponent(path)}` : ''
+    return request<DirectoryListing>(`/filesystem/directories${query}`)
+  },
   listProjects: () => request<ProjectSummary[]>('/projects'),
   createProject: (payload: Partial<Project>) =>
     request<Project>('/projects', { method: 'POST', body: JSON.stringify(payload) }),
   getProject: (projectId: number) => request<Project>(`/projects/${projectId}`),
+  listProjectBranches: (projectId: number) => request<{ branches: string[] }>(`/projects/${projectId}/branches`),
   updateProject: (projectId: number, payload: Partial<Project>) =>
     request<Project>(`/projects/${projectId}`, { method: 'PATCH', body: JSON.stringify(payload) }),
 
@@ -204,10 +206,10 @@ export const api = {
   getWorkItem: (workItemId: number) => request<WorkItem>(`/work-items/${workItemId}`),
   updateWorkItem: (workItemId: number, payload: Partial<WorkItem>) =>
     request<WorkItem>(`/work-items/${workItemId}`, { method: 'PATCH', body: JSON.stringify(payload) }),
-  moveWorkItem: (workItemId: number, status: WorkItemStatus, sortOrder?: number) =>
+  moveWorkItem: (workItemId: number, status: WorkItemStatus) =>
     request<WorkItem>(`/work-items/${workItemId}/move`, {
       method: 'POST',
-      body: JSON.stringify({ status, sort_order: sortOrder }),
+      body: JSON.stringify({ status }),
     }),
   approveBrief: (workItemId: number) =>
     request<WorkItem>(`/work-items/${workItemId}/approve-brief`, { method: 'POST' }),
@@ -224,6 +226,11 @@ export const api = {
     request<WorkItem>(`/work-items/${workItemId}/reject`, {
       method: 'POST',
       body: JSON.stringify({ comment }),
+    }),
+  answerQuestions: (workItemId: number, answer: string) =>
+    request<WorkItem>(`/work-items/${workItemId}/answer-questions`, {
+      method: 'POST',
+      body: JSON.stringify({ answer }),
     }),
   resetAgenticWork: (workItemId: number) =>
     request<WorkItem>(`/work-items/${workItemId}/reset-agentic-work`, { method: 'POST' }),
@@ -246,6 +253,5 @@ export const api = {
   listAgentRuns: (workItemId: number) => request<AgentRun[]>(`/work-items/${workItemId}/agent-runs`),
   cancelRun: (agentRunId: number) =>
     request<AgentRun>(`/agent-runs/${agentRunId}/cancel`, { method: 'POST' }),
-  listTestRuns: (workItemId: number) => request<TestRun[]>(`/work-items/${workItemId}/test-runs`),
   listFileChanges: (workItemId: number) => request<FileChange[]>(`/work-items/${workItemId}/file-changes`),
 }

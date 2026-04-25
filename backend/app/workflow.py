@@ -7,15 +7,20 @@ import selectors
 import shlex
 import subprocess
 import time
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from sqlalchemy import delete, desc, select, update
 from sqlalchemy.orm import Session
 
-from app.database import SessionLocal
+from app.database import DATABASE_URL, SessionLocal, get_psycopg_database_url
 from app.models import (
     AgentRun,
     AgentRunStatus,
@@ -29,9 +34,9 @@ from app.models import (
     FindingSeverity,
     FindingStatus,
     ReviewFinding,
-    TestRun,
-    TestRunStatus,
     TicketComment,
+    WorkflowInterrupt,
+    WorkflowInterruptStatus,
     WorkItem,
     WorkItemStatus,
     utcnow,
@@ -66,7 +71,6 @@ GRAPH_NODES = {
     "questions": "Questions",
     "claude_development": "Develop",
     "collect_file_changes": "Collect File Changes",
-    "run_tests": "Run Tests",
     "agent_review": "Agent Review",
     "route_review": "Route Review",
     "adjust": "Adjust",
@@ -80,7 +84,6 @@ CTO_ACTIONS = {
     "ask_user",
     "develop",
     "collect_files",
-    "run_tests",
     "review",
     "adjust",
     "human_review",
@@ -99,13 +102,38 @@ class WorkflowState(TypedDict, total=False):
     plan: dict[str, Any]
     plan_review: dict[str, Any]
     questions_pending: bool
+    human_answer: str
     developed: bool
     claude_run_id: int
     files_collected: bool
-    tests_done: bool
     review: dict[str, Any]
     blocked: bool
     block_reason: str
+
+
+_TEST_CHECKPOINTER = InMemorySaver()
+
+
+@contextmanager
+def _workflow_checkpointer():
+    if DATABASE_URL.startswith("sqlite"):
+        yield _TEST_CHECKPOINTER
+        return
+    with PostgresSaver.from_conn_string(get_psycopg_database_url()) as saver:
+        saver.setup()
+        yield saver
+
+
+def _workflow_config(thread_id: str) -> dict[str, Any]:
+    return {"configurable": {"thread_id": thread_id}, "recursion_limit": 80}
+
+
+def _ensure_workflow_thread_id(db: Session, work_item: WorkItem) -> str:
+    if not work_item.workflow_thread_id:
+        work_item.workflow_thread_id = f"work-item-{work_item.id}-{uuid.uuid4()}"
+        db.commit()
+        db.refresh(work_item)
+    return work_item.workflow_thread_id
 
 
 def _slugify(value: str) -> str:
@@ -579,7 +607,6 @@ Hard rules:
 Project: {project.name}
 Repository worktree: {work_item.worktree_path}
 Base branch: {project.base_branch}
-Configured test command: {project.test_command or "No test command configured"}
 
 Ticket #{work_item.id}: {work_item.title}
 Description:
@@ -685,7 +712,6 @@ Hard rules:
 Project: {project.name}
 Repository worktree: {work_item.worktree_path}
 Base branch: {project.base_branch}
-Configured test command: {project.test_command or "No test command configured"}
 
 Ticket #{work_item.id}: {work_item.title}
 Description:
@@ -711,7 +737,7 @@ Return shape if possible:
   "summary": "what changed",
   "files_changed": ["path"],
   "commands_run": ["command"],
-  "tests_run": ["command or none"],
+  "checks_run": ["command or none"],
   "unresolved_issues": ["issue"],
   "decisions": [
     {{"type": "implementation_choice", "summary": "choice", "rationale": "why", "blocking": false}}
@@ -803,7 +829,7 @@ def run_claude_plan(db: Session, work_item: WorkItem) -> dict[str, Any]:
                 "questions_for_user": questions,
                 "assumptions": [],
                 "risks": [],
-                "test_plan": [work_item.project.test_command or "No test command configured"],
+                "test_plan": ["Run relevant repository checks if safe and available."],
             }
         )
         create_graph_event(
@@ -1021,6 +1047,14 @@ def route_after_plan_review(db: Session, work_item: WorkItem, plan: dict[str, An
     return False
 
 
+def _questions_for_human_input(plan: dict[str, Any], review: dict[str, Any]) -> list[str]:
+    questions = [*plan.get("questions_for_user", []), *review.get("questions_for_user", [])]
+    questions = [str(question).strip() for question in questions if str(question).strip()]
+    if not questions and review.get("verdict") in {"needs_user", "unsafe"}:
+        questions = [review.get("summary") or "Codex marked the plan as unsafe or needing user input."]
+    return questions
+
+
 def run_claude(
     db: Session,
     work_item: WorkItem,
@@ -1232,138 +1266,10 @@ def collect_file_changes(db: Session, work_item: WorkItem, agent_run_id: int | N
     )
 
 
-def run_tests(db: Session, work_item: WorkItem) -> TestRun:
-    command = work_item.project.test_command
-    run = _create_run(
-        db,
-        work_item.id,
-        AgentType.TEST_RUNNER,
-        {"command": command or "No test command configured"},
-    )
-    create_graph_event(
-        db,
-        work_item.id,
-        "run_tests",
-        GRAPH_NODES["run_tests"],
-        "running",
-        "Preparing test run",
-        agent_run_id=run.id,
-    )
-    if not command or not command.strip():
-        test_run = TestRun(
-            work_item_id=work_item.id,
-            agent_run_id=run.id,
-            command="No test command configured",
-            status=TestRunStatus.SKIPPED,
-            started_at=utcnow(),
-            completed_at=utcnow(),
-        )
-        db.add(test_run)
-        _complete_run(db, run, {"status": "skipped"})
-        db.commit()
-        create_graph_event(
-            db,
-            work_item.id,
-            "run_tests",
-            GRAPH_NODES["run_tests"],
-            "skipped",
-            "Tests skipped; no command configured",
-            severity=EventSeverity.WARNING,
-            agent_run_id=run.id,
-        )
-        create_event(
-            db,
-            work_item.id,
-            "tests_skipped",
-            "Tests skipped; no command configured",
-            severity=EventSeverity.WARNING,
-            agent_run_id=run.id,
-            current_agent_status="Tests skipped",
-        )
-        return test_run
-
-    create_event(
-        db,
-        work_item.id,
-        "tests_started",
-        f"Tests running: {command}",
-        agent_run_id=run.id,
-        current_agent_status="Tests running",
-    )
-    started_at = utcnow()
-    try:
-        result = _run_streamed_process(
-            db,
-            work_item,
-            node_id="run_tests",
-            command=command,
-            cwd=work_item.worktree_path or ".",
-            agent_run_id=run.id,
-            timeout=int(os.getenv("TEST_TIMEOUT_SECONDS", "900")),
-            shell=True,
-        )
-    except WorkflowError as exc:
-        _fail_run(db, run, str(exc))
-        create_event(
-            db,
-            work_item.id,
-            "tests_failed",
-            f"Tests failed: {exc}",
-            severity=EventSeverity.ERROR,
-            agent_run_id=run.id,
-            current_agent_status="Tests failed",
-        )
-        raise
-    passed = result.returncode == 0
-    test_run = TestRun(
-        work_item_id=work_item.id,
-        agent_run_id=run.id,
-        command=command,
-        status=TestRunStatus.PASSED if passed else TestRunStatus.FAILED,
-        stdout=_truncate(result.stdout),
-        stderr=_truncate(result.stderr),
-        exit_code=result.returncode,
-        started_at=started_at,
-        completed_at=utcnow(),
-    )
-    db.add(test_run)
-    if passed:
-        _complete_run(db, run, {"exit_code": result.returncode, "status": "passed"})
-    else:
-        _fail_run(db, run, "Configured test command failed", {"exit_code": result.returncode})
-    db.commit()
-    create_event(
-        db,
-        work_item.id,
-        "tests_passed" if passed else "tests_failed",
-        "Tests passed" if passed else "Tests failed",
-        severity=EventSeverity.SUCCESS if passed else EventSeverity.ERROR,
-        agent_run_id=run.id,
-        payload_json={"exit_code": result.returncode},
-        current_agent_status="Tests passed" if passed else "Tests failed",
-    )
-    return test_run
-
-
 def _git_diff_for_review(worktree_path: str) -> str:
     status = _run_subprocess(["git", "status", "--short"], worktree_path, timeout=120)
     diff = _run_subprocess(["git", "diff", "--no-ext-diff", "HEAD"], worktree_path, timeout=120)
     return f"Git status:\n{status.stdout}\n\nGit diff:\n{diff.stdout}"
-
-
-def _latest_test_payload(db: Session, work_item_id: int) -> dict[str, Any] | None:
-    test_run = db.scalar(
-        select(TestRun).where(TestRun.work_item_id == work_item_id).order_by(desc(TestRun.id)).limit(1)
-    )
-    if test_run is None:
-        return None
-    return {
-        "command": test_run.command,
-        "status": test_run.status.value,
-        "exit_code": test_run.exit_code,
-        "stdout": test_run.stdout,
-        "stderr": test_run.stderr,
-    }
 
 
 def _implementation_summary(db: Session, work_item_id: int) -> str:
@@ -1412,7 +1318,7 @@ Return ONLY valid JSON with this shape:
 }}
 
 Review for correctness against the approved brief, likely bugs, missed acceptance criteria,
-and test adequacy. Mark a finding blocking only when it should prevent human review.
+and obvious verification gaps. Mark a finding blocking only when it should prevent human review.
 
 Ticket #{work_item.id}: {work_item.title}
 Description:
@@ -1423,9 +1329,6 @@ Approved Execution Brief:
 
 Claude Implementation Summary:
 {_implementation_summary(db, work_item.id)}
-
-Latest Test Output:
-{json.dumps(_latest_test_payload(db, work_item.id), indent=2)}
 
 Diff:
 {diff}
@@ -1778,7 +1681,6 @@ def _state_summary(state: WorkflowState) -> dict[str, Any]:
         "questions_pending": bool(state.get("questions_pending")),
         "developed": bool(state.get("developed")),
         "files_collected": bool(state.get("files_collected")),
-        "tests_done": bool(state.get("tests_done")),
         "has_review": bool(state.get("review")),
         "review_has_blocking_findings": _latest_review_has_blocking_findings(state.get("review")),
     }
@@ -1788,8 +1690,8 @@ def _normal_cto_action(value: str | None) -> str:
     aliases = {
         "implement": "develop",
         "implementation": "develop",
-        "test": "run_tests",
-        "tests": "run_tests",
+        "test": "review",
+        "tests": "review",
         "review_implementation": "review",
         "agent_review": "review",
         "move_to_human_review": "human_review",
@@ -1835,9 +1737,6 @@ def _fake_cto_decision(work_item: WorkItem, state: WorkflowState) -> dict[str, A
     elif not state.get("files_collected"):
         action = "collect_files"
         rationale = "Collect changed files after development."
-    elif not state.get("tests_done"):
-        action = "run_tests"
-        rationale = "Run configured tests before agent review."
     elif not state.get("review"):
         action = "review"
         rationale = "Have Codex review the implementation."
@@ -1861,7 +1760,7 @@ You are the CTO/supervisor agent for a local agentic project board.
 Your job is to decide the next workflow action. You do not edit files directly.
 Return ONLY JSON with this shape:
 {{
-  "next_action": "prepare_worktree | plan | plan_review | ask_user | develop | collect_files | run_tests | review | adjust | human_review | block",
+  "next_action": "prepare_worktree | plan | plan_review | ask_user | develop | collect_files | review | adjust | human_review | block",
   "rationale": "why this is the correct next step",
   "instructions_for_worker": "specific instructions for the next worker, if any",
   "questions_for_user": ["question"],
@@ -2017,21 +1916,18 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
         elif action != "prepare_worktree" and not state.get("worktree_ready") and not work_item.worktree_path:
             action = "prepare_worktree"
             reason = "Guardrail requires an isolated worktree before agent work."
-        elif action in {"plan_review", "develop", "collect_files", "run_tests", "review", "adjust", "human_review"} and not state.get("plan"):
+        elif action in {"plan_review", "develop", "collect_files", "review", "adjust", "human_review"} and not state.get("plan"):
             action = "plan"
             reason = "Guardrail requires a plan before downstream work."
-        elif action in {"develop", "collect_files", "run_tests", "review", "adjust", "human_review"} and not state.get("plan_review"):
+        elif action in {"develop", "collect_files", "review", "adjust", "human_review"} and not state.get("plan_review"):
             action = "plan_review"
             reason = "Guardrail requires plan review before implementation."
         elif action == "ask_user" and not state.get("questions_pending"):
             action = "develop"
             reason = "Guardrail found no pending questions, so development can continue."
-        elif action in {"collect_files", "run_tests", "review"} and not state.get("developed"):
+        elif action in {"collect_files", "review"} and not state.get("developed"):
             action = "develop"
-            reason = "Guardrail requires implementation before files, tests, or review."
-        elif action == "review" and not state.get("tests_done"):
-            action = "run_tests"
-            reason = "Guardrail requires tests before agent review."
+            reason = "Guardrail requires implementation before files or review."
         elif action == "adjust":
             if not state.get("review"):
                 action = "review"
@@ -2139,12 +2035,52 @@ def plan_review_node(state: WorkflowState) -> WorkflowState:
 
 
 def questions_node(state: WorkflowState) -> WorkflowState:
+    plan = state.get("plan") or {}
+    review = state.get("plan_review") or {}
+    questions = _questions_for_human_input(plan, review)
+    if not questions:
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, state["work_item_id"])
+            if work_item is None:
+                return {**state, "blocked": True, "block_reason": "Work item not found"}
+            create_graph_event(
+                db,
+                work_item.id,
+                "questions",
+                GRAPH_NODES["questions"],
+                "skipped",
+                "No user questions; continuing to development",
+                severity=EventSeverity.SUCCESS,
+            )
+        return {**state, "questions_pending": False}
+
+    answer = interrupt(
+        {
+            "type": "questions",
+            "title": "Agents need your input before development continues",
+            "questions": questions,
+        }
+    )
+    answer_text = str(answer.get("answer") if isinstance(answer, dict) else answer).strip()
     with SessionLocal() as db:
         work_item = db.get(WorkItem, state["work_item_id"])
         if work_item is None:
             return {**state, "blocked": True, "block_reason": "Work item not found"}
-        route_after_plan_review(db, work_item, state.get("plan") or {}, state.get("plan_review") or {})
-        return {**state, "blocked": True, "block_reason": "Waiting for user answer"}
+        work_item.status = WorkItemStatus.IN_DEVELOPMENT
+        work_item.current_agent_status = "Development · answer received"
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "questions",
+            GRAPH_NODES["questions"],
+            "success",
+            "Human answered pending questions; continuing workflow",
+            severity=EventSeverity.SUCCESS,
+            payload_json={"answered": True},
+            current_agent_status="Development · answer received",
+        )
+    return {**state, "questions_pending": False, "human_answer": answer_text}
 
 
 def develop_node(state: WorkflowState) -> WorkflowState:
@@ -2163,15 +2099,6 @@ def collect_files_node(state: WorkflowState) -> WorkflowState:
             return {**state, "blocked": True, "block_reason": "Work item not found"}
         collect_file_changes(db, work_item, state.get("claude_run_id"))
         return {**state, "files_collected": True}
-
-
-def tests_node(state: WorkflowState) -> WorkflowState:
-    with SessionLocal() as db:
-        work_item = db.get(WorkItem, state["work_item_id"])
-        if work_item is None:
-            return {**state, "blocked": True, "block_reason": "Work item not found"}
-        run_tests(db, work_item)
-        return {**state, "tests_done": True}
 
 
 def review_node(state: WorkflowState) -> WorkflowState:
@@ -2227,7 +2154,6 @@ def adjust_node(state: WorkflowState) -> WorkflowState:
             **state,
             "developed": False,
             "files_collected": False,
-            "tests_done": False,
             "review": {},
         }
 
@@ -2291,7 +2217,7 @@ def block_node(state: WorkflowState) -> WorkflowState:
         return {**state, "blocked": True, "block_reason": reason}
 
 
-def build_agentic_workflow_graph():
+def build_agentic_workflow_graph(checkpointer=None):
     graph = StateGraph(WorkflowState)
     graph.add_node("cto_decide", cto_decide_node)
     graph.add_node("guardrails", guardrails_node)
@@ -2301,7 +2227,6 @@ def build_agentic_workflow_graph():
     graph.add_node("ask_user", questions_node)
     graph.add_node("develop", develop_node)
     graph.add_node("collect_files", collect_files_node)
-    graph.add_node("run_tests", tests_node)
     graph.add_node("review", review_node)
     graph.add_node("adjust", adjust_node)
     graph.add_node("human_review", human_review_node)
@@ -2319,7 +2244,6 @@ def build_agentic_workflow_graph():
             "ask_user": "ask_user",
             "develop": "develop",
             "collect_files": "collect_files",
-            "run_tests": "run_tests",
             "review": "review",
             "adjust": "adjust",
             "human_review": "human_review",
@@ -2332,15 +2256,111 @@ def build_agentic_workflow_graph():
         "plan_review",
         "develop",
         "collect_files",
-        "run_tests",
         "review",
         "adjust",
     ]:
         graph.add_edge(node, "cto_decide")
-    graph.add_edge("ask_user", END)
+    graph.add_edge("ask_user", "cto_decide")
     graph.add_edge("human_review", END)
     graph.add_edge("block", END)
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
+
+
+def _interrupt_payload(interrupt_value: Any) -> dict[str, Any]:
+    if isinstance(interrupt_value, dict):
+        return interrupt_value
+    return {"type": "input", "message": str(interrupt_value)}
+
+
+def _chunk_interrupts(chunk: dict[str, Any]) -> tuple[Any, ...]:
+    interrupts = chunk.get("__interrupt__")
+    if isinstance(interrupts, tuple):
+        return interrupts
+    return ()
+
+
+def _persist_workflow_interrupt(
+    db: Session, work_item_id: int, thread_id: str, graph_interrupt: Any
+) -> None:
+    work_item = db.get(WorkItem, work_item_id)
+    if work_item is None:
+        return
+    interrupt_id = str(getattr(graph_interrupt, "id", ""))
+    payload = _interrupt_payload(getattr(graph_interrupt, "value", None))
+    interrupt_type = str(payload.get("type") or "input")
+    existing = db.scalar(
+        select(WorkflowInterrupt).where(
+            WorkflowInterrupt.work_item_id == work_item_id,
+            WorkflowInterrupt.langgraph_interrupt_id == interrupt_id,
+        )
+    )
+    if existing is not None:
+        return
+
+    db.query(WorkflowInterrupt).filter(
+        WorkflowInterrupt.work_item_id == work_item_id,
+        WorkflowInterrupt.status == WorkflowInterruptStatus.PENDING,
+    ).update({WorkflowInterrupt.status: WorkflowInterruptStatus.CANCELLED})
+
+    db.add(
+        WorkflowInterrupt(
+            work_item_id=work_item_id,
+            workflow_thread_id=thread_id,
+            langgraph_interrupt_id=interrupt_id,
+            interrupt_type=interrupt_type,
+            status=WorkflowInterruptStatus.PENDING,
+            payload_json=payload,
+        )
+    )
+    work_item.status = WorkItemStatus.BLOCKED
+    work_item.current_agent_status = "Development · waiting for your answer"
+    db.commit()
+
+    questions = [str(question).strip() for question in payload.get("questions", []) if str(question).strip()]
+    if questions:
+        body = "Agents need your input before development continues:\n\n" + "\n".join(
+            f"- {question}" for question in questions
+        )
+    else:
+        body = str(payload.get("message") or payload.get("title") or "Agents need your input.")
+    create_comment(db, work_item_id, body, author_type=CommentAuthorType.SYSTEM)
+    create_graph_event(
+        db,
+        work_item_id,
+        "questions",
+        GRAPH_NODES["questions"],
+        "running",
+        "Agents are waiting for your answer",
+        severity=EventSeverity.WARNING,
+        payload_json=payload,
+        current_agent_status="Development · waiting for your answer",
+    )
+    create_event(
+        db,
+        work_item_id,
+        "human_input_required",
+        "Workflow paused for human input",
+        severity=EventSeverity.WARNING,
+        current_agent_status="Development · waiting for your answer",
+    )
+
+
+def _stream_workflow(work_item_id: int, graph_input: dict[str, Any] | Command) -> None:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, work_item_id)
+        if work_item is None:
+            return
+        thread_id = _ensure_workflow_thread_id(db, work_item)
+
+    with _workflow_checkpointer() as checkpointer:
+        workflow_graph = build_agentic_workflow_graph(checkpointer)
+        for chunk in workflow_graph.stream(graph_input, config=_workflow_config(thread_id)):
+            interrupts = _chunk_interrupts(chunk)
+            if not interrupts:
+                continue
+            with SessionLocal() as db:
+                _persist_workflow_interrupt(db, work_item_id, thread_id, interrupts[0])
+            return
 
 
 def execute_workflow(work_item_id: int) -> None:
@@ -2350,6 +2370,7 @@ def execute_workflow(work_item_id: int) -> None:
             if work_item is None:
                 return
             validate_ready_for_implementation(work_item)
+            _ensure_workflow_thread_id(db, work_item)
             work_item.status = WorkItemStatus.IN_DEVELOPMENT
             work_item.current_agent_status = "Implementation starting"
             db.commit()
@@ -2360,11 +2381,7 @@ def execute_workflow(work_item_id: int) -> None:
                 "Implementation workflow started",
                 current_agent_status="Implementation starting",
             )
-        workflow_graph = build_agentic_workflow_graph()
-        workflow_graph.invoke(
-            {"work_item_id": work_item_id, "step_count": 0},
-            config={"recursion_limit": 80},
-        )
+        _stream_workflow(work_item_id, {"work_item_id": work_item_id, "step_count": 0})
     except Exception as exc:  # noqa: BLE001 - background task must persist failures.
         with SessionLocal() as db:
             work_item = db.get(WorkItem, work_item_id)
@@ -2380,6 +2397,44 @@ def execute_workflow(work_item_id: int) -> None:
                 f"Workflow failed: {exc}",
                 severity=EventSeverity.ERROR,
                 current_agent_status="Blocked · workflow failed",
+            )
+
+
+def resume_workflow(work_item_id: int, answer: str) -> None:
+    try:
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, work_item_id)
+            if work_item is None:
+                return
+            validate_ready_for_implementation(work_item)
+            if not work_item.workflow_thread_id:
+                raise WorkflowError("Cannot resume workflow without a LangGraph thread")
+            work_item.status = WorkItemStatus.IN_DEVELOPMENT
+            work_item.current_agent_status = "Implementation resuming"
+            db.commit()
+            create_event(
+                db,
+                work_item.id,
+                "workflow_resumed",
+                "Implementation workflow resumed from human input",
+                current_agent_status="Implementation resuming",
+            )
+        _stream_workflow(work_item_id, Command(resume={"answer": answer}))
+    except Exception as exc:  # noqa: BLE001 - background task must persist failures.
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, work_item_id)
+            if work_item is None:
+                return
+            work_item.status = WorkItemStatus.BLOCKED
+            work_item.current_agent_status = "Blocked · workflow resume failed"
+            db.commit()
+            create_event(
+                db,
+                work_item_id,
+                "failed",
+                f"Workflow resume failed: {exc}",
+                severity=EventSeverity.ERROR,
+                current_agent_status="Blocked · workflow resume failed",
             )
 
 

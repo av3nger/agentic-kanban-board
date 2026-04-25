@@ -15,9 +15,6 @@ from app.models import (
     FileChangeType,
     FindingSeverity,
     FindingStatus,
-    Priority,
-    ProjectType,
-    TestRunStatus,
     WorkItemStatus,
 )
 
@@ -29,11 +26,8 @@ class ORMModel(BaseModel):
 class ProjectBase(BaseModel):
     name: str = Field(min_length=1, max_length=240)
     description: str | None = None
-    project_type: ProjectType = ProjectType.INTERNAL
     repo_path: str | None = None
     base_branch: str | None = None
-    test_command: str | None = None
-    worktree_root: str | None = None
 
 
 class ProjectCreate(ProjectBase):
@@ -43,11 +37,8 @@ class ProjectCreate(ProjectBase):
 class ProjectUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=240)
     description: str | None = None
-    project_type: ProjectType | None = None
     repo_path: str | None = None
     base_branch: str | None = None
-    test_command: str | None = None
-    worktree_root: str | None = None
 
 
 class ProjectRead(ProjectBase, ORMModel):
@@ -63,32 +54,50 @@ class ProjectSummary(ProjectRead):
     blocked_count: int = 0
 
 
+class ProjectBranchesRead(BaseModel):
+    branches: list[str] = Field(default_factory=list)
+
+
+class DirectoryEntryRead(BaseModel):
+    name: str
+    path: str
+
+
+class DirectoryListingRead(BaseModel):
+    path: str
+    parent_path: str | None = None
+    directories: list[DirectoryEntryRead] = Field(default_factory=list)
+
+
+class PendingHumanInputRead(BaseModel):
+    id: int
+    type: str
+    questions: list[str] = Field(default_factory=list)
+    payload_json: dict[str, Any] | None = None
+    created_at: datetime
+
+
 class WorkItemBase(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     description: str | None = None
-    priority: Priority = Priority.MEDIUM
 
 
 class WorkItemCreate(WorkItemBase):
     status: WorkItemStatus = WorkItemStatus.BACKLOG
-    sort_order: int = 0
 
 
 class WorkItemUpdate(BaseModel):
     title: str | None = Field(default=None, min_length=1, max_length=300)
     description: str | None = None
-    priority: Priority | None = None
     status: WorkItemStatus | None = None
     execution_brief: str | None = None
     current_agent_status: str | None = None
     latest_event_summary: str | None = None
     max_review_rounds: int | None = Field(default=None, ge=0, le=10)
-    sort_order: int | None = None
 
 
 class WorkItemMove(BaseModel):
     status: WorkItemStatus
-    sort_order: int | None = None
 
 
 class WorkItemRead(WorkItemBase, ORMModel):
@@ -103,13 +112,13 @@ class WorkItemRead(WorkItemBase, ORMModel):
     max_review_rounds: int
     branch_name: str | None
     worktree_path: str | None
-    sort_order: int
     created_at: datetime
     updated_at: datetime
     comment_count: int = 0
     review_finding_count: int = 0
     blocking_decision_count: int = 0
     open_blocking_finding_count: int = 0
+    pending_human_input: PendingHumanInputRead | None = None
 
 
 class CommentCreate(BaseModel):
@@ -124,14 +133,6 @@ class CommentRead(ORMModel):
     body: str
     created_at: datetime
     updated_at: datetime
-
-
-class AgentEventCreate(BaseModel):
-    event_type: str = Field(min_length=1, max_length=120)
-    severity: EventSeverity = EventSeverity.INFO
-    message: str = Field(min_length=1)
-    payload_json: dict[str, Any] | None = None
-    agent_run_id: int | None = None
 
 
 class AgentEventRead(ORMModel):
@@ -188,21 +189,6 @@ class AgentDecisionRead(ORMModel):
     updated_at: datetime
 
 
-class TestRunRead(ORMModel):
-    id: int
-    work_item_id: int
-    agent_run_id: int | None
-    command: str
-    status: TestRunStatus
-    stdout: str | None
-    stderr: str | None
-    exit_code: int | None
-    started_at: datetime | None
-    completed_at: datetime | None
-    created_at: datetime
-    updated_at: datetime
-
-
 class FileChangeRead(ORMModel):
     id: int
     work_item_id: int
@@ -216,6 +202,10 @@ class FileChangeRead(ORMModel):
 
 class ApprovalRequest(BaseModel):
     comment: str | None = None
+
+
+class AnswerQuestionsRequest(BaseModel):
+    answer: str = Field(min_length=1)
 
 
 class RejectRequest(BaseModel):

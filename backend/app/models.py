@@ -14,14 +14,6 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-class ProjectType(str, enum.Enum):
-    FIXED_SCOPE = "fixed_scope"
-    RETAINER = "retainer"
-    INTERNAL = "internal"
-    MAINTENANCE = "maintenance"
-    RESEARCH = "research"
-
-
 class WorkItemStatus(str, enum.Enum):
     BACKLOG = "backlog"
     PLANNING = "planning"
@@ -33,13 +25,6 @@ class WorkItemStatus(str, enum.Enum):
     BLOCKED = "blocked"
 
 
-class Priority(str, enum.Enum):
-    LOW = "low"
-    MEDIUM = "medium"
-    HIGH = "high"
-    CRITICAL = "critical"
-
-
 class CommentAuthorType(str, enum.Enum):
     HUMAN = "human"
     AGENT = "agent"
@@ -49,7 +34,6 @@ class CommentAuthorType(str, enum.Enum):
 class AgentType(str, enum.Enum):
     CLAUDE = "claude"
     CODEX = "codex"
-    TEST_RUNNER = "test_runner"
     SYSTEM = "system"
 
 
@@ -58,6 +42,12 @@ class AgentRunStatus(str, enum.Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+class WorkflowInterruptStatus(str, enum.Enum):
+    PENDING = "pending"
+    ANSWERED = "answered"
     CANCELLED = "cancelled"
 
 
@@ -98,13 +88,6 @@ class DecisionSource(str, enum.Enum):
     SYSTEM = "system"
 
 
-class TestRunStatus(str, enum.Enum):
-    RUNNING = "running"
-    PASSED = "passed"
-    FAILED = "failed"
-    SKIPPED = "skipped"
-
-
 class FileChangeType(str, enum.Enum):
     ADDED = "added"
     MODIFIED = "modified"
@@ -127,13 +110,8 @@ class Project(Base, TimestampMixin):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     name: Mapped[str] = mapped_column(String(240), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
-    project_type: Mapped[ProjectType] = mapped_column(
-        enum_column(ProjectType, "project_type"), default=ProjectType.INTERNAL, nullable=False
-    )
     repo_path: Mapped[str | None] = mapped_column(Text)
     base_branch: Mapped[str | None] = mapped_column(String(240))
-    test_command: Mapped[str | None] = mapped_column(Text)
-    worktree_root: Mapped[str | None] = mapped_column(Text)
 
     work_items: Mapped[list[WorkItem]] = relationship(
         back_populates="project", cascade="all, delete-orphan"
@@ -153,24 +131,24 @@ class WorkItem(Base, TimestampMixin):
         nullable=False,
         index=True,
     )
-    priority: Mapped[Priority] = mapped_column(
-        enum_column(Priority, "priority"), default=Priority.MEDIUM, nullable=False
-    )
     execution_brief: Mapped[str | None] = mapped_column(Text)
     brief_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     current_agent_status: Mapped[str | None] = mapped_column(String(240))
     latest_event_summary: Mapped[str | None] = mapped_column(Text)
+    workflow_thread_id: Mapped[str | None] = mapped_column(String(120), index=True)
     review_round: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_review_rounds: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
     branch_name: Mapped[str | None] = mapped_column(String(300))
     worktree_path: Mapped[str | None] = mapped_column(Text)
-    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
     project: Mapped[Project] = relationship(back_populates="work_items")
     comments: Mapped[list[TicketComment]] = relationship(
         back_populates="work_item", cascade="all, delete-orphan"
     )
     agent_runs: Mapped[list[AgentRun]] = relationship(
+        back_populates="work_item", cascade="all, delete-orphan"
+    )
+    workflow_interrupts: Mapped[list[WorkflowInterrupt]] = relationship(
         back_populates="work_item", cascade="all, delete-orphan"
     )
     events: Mapped[list[AgentEvent]] = relationship(
@@ -180,9 +158,6 @@ class WorkItem(Base, TimestampMixin):
         back_populates="work_item", cascade="all, delete-orphan"
     )
     decisions: Mapped[list[AgentDecision]] = relationship(
-        back_populates="work_item", cascade="all, delete-orphan"
-    )
-    test_runs: Mapped[list[TestRun]] = relationship(
         back_populates="work_item", cascade="all, delete-orphan"
     )
     file_changes: Mapped[list[FileChange]] = relationship(
@@ -220,6 +195,27 @@ class AgentRun(Base, TimestampMixin):
 
     work_item: Mapped[WorkItem] = relationship(back_populates="agent_runs")
     events: Mapped[list[AgentEvent]] = relationship(back_populates="agent_run")
+
+
+class WorkflowInterrupt(Base, TimestampMixin):
+    __tablename__ = "workflow_interrupts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    work_item_id: Mapped[int] = mapped_column(ForeignKey("work_items.id", ondelete="CASCADE"), index=True)
+    workflow_thread_id: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    langgraph_interrupt_id: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    interrupt_type: Mapped[str] = mapped_column(String(80), nullable=False)
+    status: Mapped[WorkflowInterruptStatus] = mapped_column(
+        enum_column(WorkflowInterruptStatus, "workflow_interrupt_status"),
+        default=WorkflowInterruptStatus.PENDING,
+        nullable=False,
+        index=True,
+    )
+    payload_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    response_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    work_item: Mapped[WorkItem] = relationship(back_populates="workflow_interrupts")
 
 
 class AgentEvent(Base):
@@ -279,23 +275,6 @@ class AgentDecision(Base, TimestampMixin):
     blocking: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     work_item: Mapped[WorkItem] = relationship(back_populates="decisions")
-
-
-class TestRun(Base, TimestampMixin):
-    __tablename__ = "test_runs"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    work_item_id: Mapped[int] = mapped_column(ForeignKey("work_items.id", ondelete="CASCADE"), index=True)
-    agent_run_id: Mapped[int | None] = mapped_column(ForeignKey("agent_runs.id", ondelete="SET NULL"))
-    command: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[TestRunStatus] = mapped_column(enum_column(TestRunStatus, "test_run_status"), nullable=False)
-    stdout: Mapped[str | None] = mapped_column(Text)
-    stderr: Mapped[str | None] = mapped_column(Text)
-    exit_code: Mapped[int | None] = mapped_column(Integer)
-    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-
-    work_item: Mapped[WorkItem] = relationship(back_populates="test_runs")
 
 
 class FileChange(Base, TimestampMixin):

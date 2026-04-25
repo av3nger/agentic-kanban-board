@@ -95,11 +95,8 @@ def init_git_repo(path: Path) -> None:
 def create_project(client: TestClient, **overrides):
     payload = {
         "name": "Agent Board",
-        "project_type": "internal",
         "repo_path": "/tmp/repo",
         "base_branch": "main",
-        "test_command": "pytest",
-        "worktree_root": "/tmp/worktrees",
     }
     payload.update(overrides)
     response = client.post("/projects", json=payload)
@@ -108,7 +105,7 @@ def create_project(client: TestClient, **overrides):
 
 
 def create_ticket(client: TestClient, project_id: int, **overrides):
-    payload = {"title": "Add comments", "description": "Persist ticket comments", "priority": "medium"}
+    payload = {"title": "Add comments", "description": "Persist ticket comments"}
     payload.update(overrides)
     response = client.post(f"/projects/{project_id}/work-items", json=payload)
     assert response.status_code == 201, response.text
@@ -116,15 +113,18 @@ def create_ticket(client: TestClient, project_id: int, **overrides):
 
 
 def test_project_crud_and_repo_settings(client: TestClient) -> None:
-    missing_name = client.post("/projects", json={"project_type": "internal"})
+    missing_name = client.post("/projects", json={"repo_path": "/tmp/repo"})
     assert missing_name.status_code == 422
 
-    project = create_project(client, repo_path=None, base_branch=None, worktree_root=None)
+    project = create_project(client, repo_path=None, base_branch=None)
     assert project["repo_path"] is None
+    assert "project_type" not in project
+    assert "worktree_root" not in project
+    assert "test_command" not in project
 
     update = client.patch(
         f"/projects/{project['id']}",
-        json={"repo_path": "/code/app", "base_branch": "main", "test_command": "npm test", "worktree_root": "/tmp/wt"},
+        json={"repo_path": "/code/app", "base_branch": "main"},
     )
     assert update.status_code == 200
     assert update.json()["repo_path"] == "/code/app"
@@ -134,18 +134,59 @@ def test_project_crud_and_repo_settings(client: TestClient) -> None:
     assert projects.json()[0]["repo_configured"] is True
 
 
-def test_repo_configured_does_not_require_explicit_worktree_root(client: TestClient) -> None:
-    create_project(client, worktree_root=None)
+def test_project_branches_lists_saved_repo_branches(client: TestClient, tmp_path: Path) -> None:
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    subprocess.run(["git", "branch", "feature/cleanup"], cwd=repo_path, check=True, capture_output=True)
+    project = create_project(client, repo_path=str(repo_path), base_branch="main")
 
-    projects = client.get("/projects")
+    response = client.get(f"/projects/{project['id']}/branches")
 
-    assert projects.status_code == 200
-    assert projects.json()[0]["repo_configured"] is True
+    assert response.status_code == 200
+    assert response.json()["branches"] == ["feature/cleanup", "main"]
+
+
+def test_project_branches_requires_configured_repo(client: TestClient) -> None:
+    project = create_project(client, repo_path=None, base_branch=None)
+
+    response = client.get(f"/projects/{project['id']}/branches")
+
+    assert response.status_code == 400
+
+
+def test_directory_listing_returns_child_directories_only(client: TestClient, tmp_path: Path) -> None:
+    (tmp_path / "repo-a").mkdir()
+    (tmp_path / "repo-b").mkdir()
+    (tmp_path / "notes.txt").write_text("not a directory")
+
+    response = client.get("/filesystem/directories", params={"path": str(tmp_path)})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["path"] == str(tmp_path.resolve())
+    assert payload["parent_path"] == str(tmp_path.resolve().parent)
+    assert payload["directories"] == [
+        {"name": "repo-a", "path": str((tmp_path / "repo-a").resolve())},
+        {"name": "repo-b", "path": str((tmp_path / "repo-b").resolve())},
+    ]
+
+
+def test_directory_listing_defaults_to_home(client: TestClient, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "code").mkdir()
+
+    response = client.get("/filesystem/directories")
+
+    assert response.status_code == 200
+    assert response.json()["path"] == str(tmp_path.resolve())
 
 
 def test_work_item_brief_gate_and_move_rules(client: TestClient) -> None:
     project = create_project(client)
     ticket = create_ticket(client, project["id"])
+    assert "priority" not in ticket
+    assert "sort_order" not in ticket
+    assert "workflow_thread_id" not in ticket
 
     ready = client.post(f"/work-items/{ticket['id']}/move", json={"status": "ready"})
     assert ready.status_code == 400
@@ -178,29 +219,18 @@ def test_comments_and_events_are_persisted(client: TestClient) -> None:
     assert comments.status_code == 200
     assert [item["body"] for item in comments.json()] == ["Please keep this flat."]
 
-    event = client.post(
-        f"/work-items/{ticket['id']}/events",
-        json={"event_type": "claude_started", "message": "Claude running", "severity": "info"},
-    )
-    assert event.status_code == 201
-
     events = client.get(f"/work-items/{ticket['id']}/events")
     assert events.status_code == 200
-    assert events.json()[-1]["message"] == "Claude running"
+    assert events.json()[-1]["message"] == "Ticket created"
 
     refreshed = client.get(f"/work-items/{ticket['id']}")
-    assert refreshed.json()["latest_event_summary"] == "Claude running"
+    assert refreshed.json()["latest_event_summary"] == "Ticket created"
     assert refreshed.json()["comment_count"] == 1
 
 
 def test_project_event_stream_replays_events_after_last_event_id(client: TestClient) -> None:
     project = create_project(client)
-    ticket = create_ticket(client, project["id"])
-    event = client.post(
-        f"/work-items/{ticket['id']}/events",
-        json={"event_type": "workflow_blocked", "message": "Board should update", "severity": "warning"},
-    )
-    assert event.status_code == 201
+    create_ticket(client, project["id"])
 
     response = client.get(
         f"/projects/{project['id']}/events/stream?once=true",
@@ -210,7 +240,7 @@ def test_project_event_stream_replays_events_after_last_event_id(client: TestCli
     assert response.status_code == 200
     payload = response.text
     assert "event: agent_event" in payload
-    assert "Board should update" in payload
+    assert "Ticket created" in payload
 
 
 def test_human_approval_is_required_for_done(client: TestClient) -> None:
@@ -238,6 +268,7 @@ def test_reject_invalid_project_id(client: TestClient) -> None:
 
 def test_workflow_emits_graph_execution_events(client: TestClient, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
     repo_path = tmp_path / "repo"
     init_git_repo(repo_path)
 
@@ -245,8 +276,6 @@ def test_workflow_emits_graph_execution_events(client: TestClient, tmp_path: Pat
         client,
         repo_path=str(repo_path),
         base_branch="main",
-        test_command=None,
-        worktree_root=str(tmp_path / "worktrees"),
     )
     ticket = create_ticket(client, project["id"], title="Stream graph execution")
     saved = client.patch(
@@ -270,7 +299,7 @@ def test_workflow_emits_graph_execution_events(client: TestClient, tmp_path: Pat
     assert "codex_plan_review" in node_ids
     assert "claude_development" in node_ids
     assert "collect_file_changes" in node_ids
-    assert "run_tests" in node_ids
+    assert "run_tests" not in node_ids
     assert "agent_review" in node_ids
     assert "human_review" in node_ids
     assert any(event["event_type"] == "graph_node_output" for event in graph_events)
@@ -279,6 +308,7 @@ def test_workflow_emits_graph_execution_events(client: TestClient, tmp_path: Pat
 
 def test_workflow_pauses_for_plan_questions(client: TestClient, tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("AGENTIC_FAKE_PLAN_QUESTIONS", "Which billing provider should be used?")
     repo_path = tmp_path / "repo"
     init_git_repo(repo_path)
@@ -287,8 +317,6 @@ def test_workflow_pauses_for_plan_questions(client: TestClient, tmp_path: Path, 
         client,
         repo_path=str(repo_path),
         base_branch="main",
-        test_command=None,
-        worktree_root=str(tmp_path / "worktrees"),
     )
     ticket = create_ticket(client, project["id"], title="Ask before building")
     client.patch(
@@ -312,10 +340,83 @@ def test_workflow_pauses_for_plan_questions(client: TestClient, tmp_path: Path, 
     assert question_events[-1]["event_type"] == "graph_node_started"
 
 
+def test_workflow_exposes_pending_human_input_on_board_cards(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTIC_FAKE_PLAN_QUESTIONS", "Which billing provider should be used?")
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    project = create_project(
+        client,
+        repo_path=str(repo_path),
+        base_branch="main",
+    )
+    ticket = create_ticket(client, project["id"], title="Ask inline on board")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: ask first."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    started = client.post(f"/work-items/{ticket['id']}/start-implementation")
+
+    assert started.status_code == 200, started.text
+    board_ticket = client.get(f"/projects/{project['id']}/work-items").json()[0]
+    assert board_ticket["status"] == "blocked"
+    assert board_ticket["pending_human_input"]["type"] == "questions"
+    assert board_ticket["pending_human_input"]["questions"] == [
+        "Which billing provider should be used?"
+    ]
+
+
+def test_answer_questions_stores_comment_and_resumes_workflow(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AGENTIC_FAKE_PLAN_QUESTIONS", "Which billing provider should be used?")
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    project = create_project(
+        client,
+        repo_path=str(repo_path),
+        base_branch="main",
+    )
+    ticket = create_ticket(client, project["id"], title="Answer inline")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: answer question."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    client.post(f"/work-items/{ticket['id']}/start-implementation")
+
+    answered = client.post(
+        f"/work-items/{ticket['id']}/answer-questions",
+        json={"answer": "Use Stripe for the first implementation."},
+    )
+
+    assert answered.status_code == 200, answered.text
+    refreshed = client.get(f"/work-items/{ticket['id']}").json()
+    assert refreshed["pending_human_input"] is None
+    assert refreshed["status"] == "human_review"
+    comments = client.get(f"/work-items/{ticket['id']}/comments").json()
+    assert comments[-1]["author_type"] == "human"
+    assert comments[-1]["body"] == "Use Stripe for the first implementation."
+
+
+def test_answer_questions_requires_pending_interrupt(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+
+    answered = client.post(
+        f"/work-items/{ticket['id']}/answer-questions",
+        json={"answer": "Nothing pending."},
+    )
+
+    assert answered.status_code == 400
+
+
 def test_reset_agentic_work_clears_runs_events_and_preserves_human_context(
     client: TestClient, tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
     repo_path = tmp_path / "repo"
     init_git_repo(repo_path)
 
@@ -323,8 +424,6 @@ def test_reset_agentic_work_clears_runs_events_and_preserves_human_context(
         client,
         repo_path=str(repo_path),
         base_branch="main",
-        test_command=None,
-        worktree_root=str(tmp_path / "worktrees"),
     )
     ticket = create_ticket(client, project["id"], title="Reset me")
     client.post(
@@ -344,7 +443,7 @@ def test_reset_agentic_work_clears_runs_events_and_preserves_human_context(
     assert started.status_code == 200, started.text
     assert client.get(f"/work-items/{ticket['id']}/events").json()
     assert client.get(f"/work-items/{ticket['id']}/agent-runs").json()
-    assert client.get(f"/work-items/{ticket['id']}/test-runs").json()
+    assert client.get(f"/work-items/{ticket['id']}/test-runs").status_code == 404
 
     reset = client.post(f"/work-items/{ticket['id']}/reset-agentic-work")
 
@@ -358,7 +457,7 @@ def test_reset_agentic_work_clears_runs_events_and_preserves_human_context(
     assert reset_ticket["review_round"] == 0
     assert client.get(f"/work-items/{ticket['id']}/events").json() == []
     assert client.get(f"/work-items/{ticket['id']}/agent-runs").json() == []
-    assert client.get(f"/work-items/{ticket['id']}/test-runs").json() == []
+    assert client.get(f"/work-items/{ticket['id']}/test-runs").status_code == 404
     assert client.get(f"/work-items/{ticket['id']}/file-changes").json() == []
     comments = client.get(f"/work-items/{ticket['id']}/comments").json()
     assert [comment["body"] for comment in comments] == ["Keep this note."]

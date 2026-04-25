@@ -1,6 +1,43 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ChevronUp, Folder } from 'lucide-react'
+import { toast } from 'sonner'
+
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@/components/ui/alert-dialog'
+import { Badge as UIBadge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card } from '@/components/ui/card'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import {
+  Select as UISelect,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
+import { Textarea } from '@/components/ui/textarea'
+import { Toaster } from '@/components/ui/sonner'
 
 import {
   API_BASE,
@@ -8,12 +45,10 @@ import {
   AgentDecision,
   AgentRun,
   FileChange,
-  Priority,
   Project,
   ProjectSummary,
   ReviewFinding,
   TicketComment,
-  TestRun,
   WorkItem,
   WorkItemStatus,
   api,
@@ -37,8 +72,7 @@ const EXECUTION_NODE_METADATA: Record<string, { label: string; description: stri
   questions: { label: 'Questions', description: 'Pause if agents need human input' },
   claude_development: { label: 'Develop', description: 'Claude implements or revises the change' },
   collect_file_changes: { label: 'Collect Files', description: 'Record changed files after implementation' },
-  run_tests: { label: 'Run Tests', description: 'Execute configured test command' },
-  agent_review: { label: 'Agent Review', description: 'Codex reviews implementation and test output' },
+  agent_review: { label: 'Agent Review', description: 'Codex reviews the implementation' },
   route_review: { label: 'Route Review', description: 'Route review outcome to adjust, block, or human review' },
   adjust: { label: 'Adjust', description: 'Claude fixes blocking findings within review limits' },
   human_review: { label: 'Human Review', description: 'Waiting on final operator decision' },
@@ -77,13 +111,6 @@ interface TranscriptItem {
   tone: string
 }
 
-const PRIORITY_STYLES: Record<Priority, { label: string; className: string }> = {
-  low: { label: 'LOW', className: 'priority priority--low' },
-  medium: { label: 'MED', className: 'priority priority--medium' },
-  high: { label: 'HIGH', className: 'priority priority--high' },
-  critical: { label: 'CRIT', className: 'priority priority--critical' },
-}
-
 const STATUS_LABELS: Record<WorkItemStatus, string> = {
   backlog: 'Backlog',
   planning: 'Planning',
@@ -104,6 +131,108 @@ function visibleColumnForStatus(status: WorkItemStatus): BoardColumnId {
 
 type View = 'projects' | 'settings' | 'board' | 'ticket'
 
+interface PersistedNavigationState {
+  view: View
+  selectedProjectId: number | null
+  selectedTicketId: number | null
+}
+
+const NAVIGATION_STATE_KEY = 'kanban:navigation-state'
+const DEFAULT_NAVIGATION_STATE: PersistedNavigationState = {
+  view: 'projects',
+  selectedProjectId: null,
+  selectedTicketId: null,
+}
+
+function isView(value: unknown): value is View {
+  return value === 'projects' || value === 'settings' || value === 'board' || value === 'ticket'
+}
+
+function optionalPositiveInteger(value: unknown) {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null
+}
+
+function positiveIntegerFromRoute(value: string | undefined) {
+  if (!value) return null
+  const parsed = Number(value)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+function normalizeNavigationState(state: PersistedNavigationState): PersistedNavigationState {
+  if (state.view === 'projects') {
+    return { view: 'projects', selectedProjectId: state.selectedProjectId, selectedTicketId: null }
+  }
+  if (!state.selectedProjectId) {
+    return { ...DEFAULT_NAVIGATION_STATE }
+  }
+  if (state.view === 'ticket') {
+    if (!state.selectedTicketId) {
+      return { view: 'board', selectedProjectId: state.selectedProjectId, selectedTicketId: null }
+    }
+    return state
+  }
+  return { ...state, selectedTicketId: null }
+}
+
+function readHashNavigationState(): PersistedNavigationState | null {
+  if (typeof window === 'undefined') return null
+  const segments = window.location.hash.replace(/^#\/?/, '').split('/').filter(Boolean)
+  if (segments.length === 0) return null
+  if (segments[0] === 'projects') {
+    const persisted = readNavigationState()
+    return { view: 'projects', selectedProjectId: persisted.selectedProjectId, selectedTicketId: null }
+  }
+  if (segments[0] !== 'project') return null
+
+  const selectedProjectId = positiveIntegerFromRoute(segments[1])
+  if (!selectedProjectId) return null
+  const route = segments[2]
+  if (route === 'settings') return { view: 'settings', selectedProjectId, selectedTicketId: null }
+  if (route === 'ticket') {
+    const selectedTicketId = positiveIntegerFromRoute(segments[3])
+    if (!selectedTicketId) return null
+    return { view: 'ticket', selectedProjectId, selectedTicketId }
+  }
+  return { view: 'board', selectedProjectId, selectedTicketId: null }
+}
+
+function routeForNavigationState(state: PersistedNavigationState) {
+  const normalized = normalizeNavigationState(state)
+  if (normalized.view === 'projects' || !normalized.selectedProjectId) return '#/projects'
+  if (normalized.view === 'settings') return `#/project/${normalized.selectedProjectId}/settings`
+  if (normalized.view === 'ticket' && normalized.selectedTicketId) {
+    return `#/project/${normalized.selectedProjectId}/ticket/${normalized.selectedTicketId}`
+  }
+  return `#/project/${normalized.selectedProjectId}/board`
+}
+
+function readNavigationState(): PersistedNavigationState {
+  if (typeof window === 'undefined') return DEFAULT_NAVIGATION_STATE
+  try {
+    const stored = window.localStorage.getItem(NAVIGATION_STATE_KEY)
+    if (!stored) return DEFAULT_NAVIGATION_STATE
+    const parsed = JSON.parse(stored) as Partial<PersistedNavigationState>
+    const selectedTicketId = optionalPositiveInteger(parsed.selectedTicketId)
+    const view = isView(parsed.view) ? parsed.view : DEFAULT_NAVIGATION_STATE.view
+    return normalizeNavigationState({
+      view: view === 'ticket' && !selectedTicketId ? 'board' : view,
+      selectedProjectId: optionalPositiveInteger(parsed.selectedProjectId),
+      selectedTicketId,
+    })
+  } catch {
+    return DEFAULT_NAVIGATION_STATE
+  }
+}
+
+function readInitialNavigationState() {
+  return readHashNavigationState() ?? readNavigationState()
+}
+
+function writeNavigationState(state: PersistedNavigationState) {
+  if (typeof window === 'undefined') return
+  window.localStorage.setItem(NAVIGATION_STATE_KEY, JSON.stringify(state))
+}
+
 function formatDate(value?: string | null) {
   if (!value) return 'Not set'
   return new Intl.DateTimeFormat(undefined, {
@@ -115,12 +244,10 @@ function formatDate(value?: string | null) {
 }
 
 function useFlash() {
-  const [message, setMessage] = useState<string | null>(null)
   function flash(next: string) {
-    setMessage(next)
-    window.setTimeout(() => setMessage(null), 3200)
+    toast(next)
   }
-  return { message, flash }
+  return { flash }
 }
 
 function invalidateTicket(queryClient: ReturnType<typeof useQueryClient>, workItemId?: number, projectId?: number) {
@@ -132,7 +259,6 @@ function invalidateTicket(queryClient: ReturnType<typeof useQueryClient>, workIt
     queryClient.invalidateQueries({ queryKey: ['findings', workItemId] })
     queryClient.invalidateQueries({ queryKey: ['decisions', workItemId] })
     queryClient.invalidateQueries({ queryKey: ['runs', workItemId] })
-    queryClient.invalidateQueries({ queryKey: ['tests', workItemId] })
     queryClient.invalidateQueries({ queryKey: ['files', workItemId] })
   }
   queryClient.invalidateQueries({ queryKey: ['projects'] })
@@ -140,25 +266,82 @@ function invalidateTicket(queryClient: ReturnType<typeof useQueryClient>, workIt
 
 function App() {
   const queryClient = useQueryClient()
-  const { message, flash } = useFlash()
-  const [view, setView] = useState<View>('projects')
-  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null)
-  const [selectedTicketId, setSelectedTicketId] = useState<number | null>(null)
+  const { flash } = useFlash()
+  const [initialNavigationState] = useState(readInitialNavigationState)
+  const [view, setView] = useState<View>(initialNavigationState.view)
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(initialNavigationState.selectedProjectId)
+  const [selectedTicketId, setSelectedTicketId] = useState<number | null>(initialNavigationState.selectedTicketId)
 
   const projectsQuery = useQuery({ queryKey: ['projects'], queryFn: api.listProjects })
   const projects = projectsQuery.data ?? []
 
+  function applyNavigationState(nextState: PersistedNavigationState) {
+    const normalized = normalizeNavigationState(nextState)
+    setView(normalized.view)
+    setSelectedProjectId(normalized.selectedProjectId)
+    setSelectedTicketId(normalized.selectedTicketId)
+  }
+
+  function navigate(nextState: PersistedNavigationState) {
+    const normalized = normalizeNavigationState(nextState)
+    const route = routeForNavigationState(normalized)
+    if (typeof window !== 'undefined' && window.location.hash !== route) {
+      window.history.pushState(null, '', route)
+    }
+    applyNavigationState(normalized)
+  }
+
+  function navigateToView(nextView: View) {
+    if (nextView === 'projects') {
+      navigate({ view: 'projects', selectedProjectId, selectedTicketId: null })
+      return
+    }
+    if (!selectedProjectId) return
+    navigate({ view: nextView, selectedProjectId, selectedTicketId: nextView === 'ticket' ? selectedTicketId : null })
+  }
+
   useEffect(() => {
-    if (!selectedProjectId && projects.length > 0) {
+    const state = normalizeNavigationState({ view, selectedProjectId, selectedTicketId })
+    writeNavigationState(state)
+    if (typeof window !== 'undefined') {
+      const route = routeForNavigationState(state)
+      if (window.location.hash !== route) window.history.replaceState(null, '', route)
+    }
+  }, [selectedProjectId, selectedTicketId, view])
+
+  useEffect(() => {
+    function handleBrowserNavigation() {
+      const nextState = readHashNavigationState()
+      if (nextState) applyNavigationState(nextState)
+    }
+
+    if (!readHashNavigationState() && typeof window !== 'undefined') {
+      window.history.replaceState(null, '', routeForNavigationState(initialNavigationState))
+    }
+    window.addEventListener('popstate', handleBrowserNavigation)
+    window.addEventListener('hashchange', handleBrowserNavigation)
+    return () => {
+      window.removeEventListener('popstate', handleBrowserNavigation)
+      window.removeEventListener('hashchange', handleBrowserNavigation)
+    }
+  }, [initialNavigationState])
+
+  useEffect(() => {
+    if (projectsQuery.isLoading) return
+    if (projects.length === 0) {
+      if (selectedProjectId !== null) setSelectedProjectId(null)
+      if (view !== 'projects') setView('projects')
+      return
+    }
+    if (selectedProjectId === null) {
       setSelectedProjectId(projects[0].id)
     }
-  }, [projects, selectedProjectId])
+  }, [projects, projectsQuery.isLoading, selectedProjectId, view])
 
   const selectedProject = projects.find((project) => project.id === selectedProjectId) ?? null
 
   function openTicket(ticketId: number) {
-    setSelectedTicketId(ticketId)
-    setView('ticket')
+    navigate({ view: 'ticket', selectedProjectId, selectedTicketId: ticketId })
   }
 
   return (
@@ -168,25 +351,35 @@ function App() {
         selectedProjectId={selectedProjectId}
         view={view}
         onSelectProject={(projectId) => {
-          setSelectedProjectId(projectId)
-          setView('board')
+          navigate({ view: 'board', selectedProjectId: projectId, selectedTicketId: null })
         }}
-        onNavigate={setView}
+        onNavigate={navigateToView}
       />
       <main className="main">
-        <Topbar selectedProject={selectedProject} />
+        <Topbar selectedProject={selectedProject} showProjectContext={view !== 'projects'} />
         <div className="content">
           {view === 'projects' && (
             <ProjectList
               projects={projects}
               loading={projectsQuery.isLoading}
               onOpen={(projectId) => {
-                setSelectedProjectId(projectId)
-                setView('board')
+                navigate({ view: 'board', selectedProjectId: projectId, selectedTicketId: null })
               }}
               onCreated={(project) => {
-                setSelectedProjectId(project.id)
-                setView('settings')
+                queryClient.setQueryData<ProjectSummary[]>(['projects'], (current = []) => {
+                  if (current.some((item) => item.id === project.id)) return current
+                  return [
+                    {
+                      ...project,
+                      repo_configured: Boolean(project.repo_path),
+                      active_ticket_count: 0,
+                      human_review_count: 0,
+                      blocked_count: 0,
+                    },
+                    ...current,
+                  ]
+                })
+                navigate({ view: 'settings', selectedProjectId: project.id, selectedTicketId: null })
                 queryClient.invalidateQueries({ queryKey: ['projects'] })
                 flash('Project created')
               }}
@@ -216,7 +409,10 @@ function App() {
           {view === 'ticket' && selectedTicketId && (
             <TicketDetail
               workItemId={selectedTicketId}
-              onBack={() => setView('board')}
+              onBack={() => navigate({ view: 'board', selectedProjectId, selectedTicketId: null })}
+              onProjectResolved={(projectId) => {
+                if (projectId !== selectedProjectId) setSelectedProjectId(projectId)
+              }}
               onChanged={(ticket) => {
                 invalidateTicket(queryClient, ticket.id, ticket.project_id)
                 flash('Ticket updated')
@@ -227,7 +423,7 @@ function App() {
           {view !== 'projects' && !selectedProjectId && <EmptyState title="No project selected" body="Create a project to start configuring repo settings and tickets." />}
         </div>
       </main>
-      {message && <div className="toast">{message}</div>}
+      <Toaster position="bottom-center" />
     </div>
   )
 }
@@ -289,19 +485,21 @@ function Sidebar({
   )
 }
 
-function Topbar({ selectedProject }: { selectedProject: ProjectSummary | null }) {
+function Topbar({ selectedProject, showProjectContext }: { selectedProject: ProjectSummary | null; showProjectContext: boolean }) {
   return (
     <header className="topbar">
       <div className="search-shell">
         <span className="search-icon">⌘</span>
-        <input readOnly value={selectedProject ? selectedProject.name : 'Create or select a project'} />
+        <Input readOnly value={selectedProject ? selectedProject.name : 'Create or select a project'} />
       </div>
-      <div className="topbar-right">
-        <span className={`repo-chip ${selectedProject?.repo_configured ? 'repo-chip--ready' : ''}`}>
-          {selectedProject?.repo_configured ? 'Repo configured' : 'Repo not configured'}
-        </span>
-        <span className="workspace-chip">LOCAL</span>
-      </div>
+      {showProjectContext && selectedProject && (
+        <div className="topbar-right">
+          <span className={`repo-chip ${selectedProject.repo_configured ? 'repo-chip--ready' : ''}`}>
+            {selectedProject.repo_configured ? 'Repo configured' : 'Repo not configured'}
+          </span>
+          <span className="workspace-chip">LOCAL</span>
+        </div>
+      )}
     </header>
   )
 }
@@ -318,12 +516,11 @@ function ProjectList({
   onCreated: (project: Project) => void
 }) {
   const [name, setName] = useState('')
-  const [projectType, setProjectType] = useState<Project['project_type']>('internal')
   const createMutation = useMutation({ mutationFn: api.createProject, onSuccess: onCreated })
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    createMutation.mutate({ name, project_type: projectType })
+    createMutation.mutate({ name })
     setName('')
   }
 
@@ -339,21 +536,11 @@ function ProjectList({
           <h2>Create Project</h2>
           <label>
             Name
-            <input value={name} onChange={(event) => setName(event.target.value)} placeholder="Internal app" required />
+            <Input value={name} onChange={(event) => setName(event.target.value)} placeholder="Internal app" required />
           </label>
-          <label>
-            Project Type
-            <select value={projectType} onChange={(event) => setProjectType(event.target.value as Project['project_type'])}>
-              <option value="internal">Internal</option>
-              <option value="fixed_scope">Fixed scope</option>
-              <option value="maintenance">Maintenance</option>
-              <option value="research">Research</option>
-              <option value="retainer">Retainer</option>
-            </select>
-          </label>
-          <button className="primary-btn" disabled={createMutation.isPending || !name.trim()}>
+          <Button type="submit" disabled={createMutation.isPending || !name.trim()}>
             Create Project
-          </button>
+          </Button>
           {createMutation.error && <p className="error-text">{createMutation.error.message}</p>}
         </form>
         <div className="project-grid">
@@ -386,11 +573,17 @@ function ProjectSettings({ projectId, onSaved }: { projectId: number; onSaved: (
   const queryClient = useQueryClient()
   const projectQuery = useQuery({ queryKey: ['project', projectId], queryFn: () => api.getProject(projectId) })
   const project = projectQuery.data
+  const branchesQuery = useQuery({
+    queryKey: ['project-branches', projectId, project?.repo_path],
+    queryFn: () => api.listProjectBranches(projectId),
+    enabled: Boolean(project?.repo_path),
+  })
   const [form, setForm] = useState<Partial<Project>>({})
   const updateMutation = useMutation({
     mutationFn: (payload: Partial<Project>) => api.updateProject(projectId, payload),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['project', projectId] })
+      queryClient.invalidateQueries({ queryKey: ['project-branches', projectId] })
       onSaved()
     },
   })
@@ -411,50 +604,141 @@ function ProjectSettings({ projectId, onSaved }: { projectId: number; onSaved: (
   if (projectQuery.isLoading) return <SkeletonCard />
   if (!project) return <EmptyState title="Project not found" body="Select another project from the sidebar." />
 
+  const branchOptions = branchesQuery.data?.branches ?? []
+  const repoPathChanged = (form.repo_path ?? '') !== (project.repo_path ?? '')
+  const branchSelectDisabled = !project.repo_path || repoPathChanged || branchesQuery.isLoading || branchOptions.length === 0
+  const selectedBranchMissing = form.base_branch && !branchOptions.includes(form.base_branch)
+
   return (
     <section>
-      <PageHead title="Project Settings" subtitle="Repository isolation, base branch, test command, and worktree root for agent runs." />
+      <PageHead title="Project Settings" subtitle="Repository isolation and base branch for agent runs." />
       <form className="panel settings-form" onSubmit={submit}>
-        <label>
-          Name
-          <input value={form.name ?? ''} onChange={(event) => setField('name', event.target.value)} required />
-        </label>
-        <label>
-          Description
-          <textarea value={form.description ?? ''} onChange={(event) => setField('description', event.target.value)} rows={3} />
-        </label>
-        <label>
-          Project Type
-          <select value={form.project_type ?? 'internal'} onChange={(event) => setField('project_type', event.target.value as Project['project_type'])}>
-            <option value="internal">Internal</option>
-            <option value="fixed_scope">Fixed scope</option>
-            <option value="maintenance">Maintenance</option>
-            <option value="research">Research</option>
-            <option value="retainer">Retainer</option>
-          </select>
-        </label>
-        <div className="form-grid">
-          <label>
-            Repo Path
-            <input value={form.repo_path ?? ''} onChange={(event) => setField('repo_path', event.target.value)} placeholder="/Users/me/code/app" />
-          </label>
-          <label>
-            Base Branch
-            <input value={form.base_branch ?? ''} onChange={(event) => setField('base_branch', event.target.value)} placeholder="main" />
-          </label>
-          <label>
-            Test Command
-            <input value={form.test_command ?? ''} onChange={(event) => setField('test_command', event.target.value)} placeholder="npm test" />
-          </label>
-          <label>
-            Worktree Root
-            <input value={form.worktree_root ?? ''} onChange={(event) => setField('worktree_root', event.target.value)} placeholder="Optional · defaults to ~/.agentic-project-board/worktrees/project-ID" />
-          </label>
+        <div className="settings-section">
+          <div className="settings-field">
+            <label className="settings-label" htmlFor="project-name">Name</label>
+            <Input id="project-name" value={form.name ?? ''} onChange={(event) => setField('name', event.target.value)} required />
+          </div>
+          <div className="settings-field">
+            <label className="settings-label" htmlFor="project-description">Description</label>
+            <Textarea id="project-description" value={form.description ?? ''} onChange={(event) => setField('description', event.target.value)} rows={3} />
+          </div>
         </div>
-        <button className="primary-btn" disabled={updateMutation.isPending}>Save Settings</button>
+
+        <div className="settings-section repo-settings">
+          <div className="settings-field settings-field--wide">
+            <label className="settings-label" htmlFor="project-repo-path">Repository Directory</label>
+            <div className="repo-path-picker">
+              <Input id="project-repo-path" value={form.repo_path ?? ''} readOnly placeholder="Select a local repository directory" />
+              <DirectoryPicker
+                value={form.repo_path ?? null}
+                onChange={(path) => setForm((current) => ({ ...current, repo_path: path, base_branch: null }))}
+              />
+            </div>
+            <p className="field-hint">Browse to the local git repository root. Save settings before loading branches from a newly selected path.</p>
+          </div>
+
+          <div className="settings-field settings-field--wide">
+            <label className="settings-label">Base Branch</label>
+            <div className="branch-picker-row">
+              <UISelect value={form.base_branch ?? ''} onValueChange={(value) => setField('base_branch', value)} disabled={branchSelectDisabled}>
+                <SelectTrigger>
+                  <SelectValue placeholder={project.repo_path ? 'Select a branch' : 'Save repo path first'} />
+                </SelectTrigger>
+                <SelectContent>
+                  {selectedBranchMissing && <SelectItem value={form.base_branch ?? ''}>{form.base_branch}</SelectItem>}
+                  {branchOptions.map((branch) => (
+                    <SelectItem value={branch} key={branch}>{branch}</SelectItem>
+                  ))}
+                </SelectContent>
+              </UISelect>
+              <Button variant="outline" type="button" disabled={!project.repo_path || repoPathChanged || branchesQuery.isFetching} onClick={() => branchesQuery.refetch()}>
+                {branchesQuery.isFetching ? 'Loading' : 'Refresh'}
+              </Button>
+            </div>
+            {repoPathChanged && <p className="field-hint">Save settings to load branches from the new repo path.</p>}
+            {branchesQuery.error && <p className="error-text">{branchesQuery.error.message}</p>}
+          </div>
+        </div>
+
+        <div className="settings-actions">
+          <Button type="submit" disabled={updateMutation.isPending}>Save Settings</Button>
+        </div>
         {updateMutation.error && <p className="error-text">{updateMutation.error.message}</p>}
       </form>
     </section>
+  )
+}
+
+function DirectoryPicker({ value, onChange }: { value: string | null; onChange: (path: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const [browsePath, setBrowsePath] = useState<string | null>(value)
+  const directoriesQuery = useQuery({
+    queryKey: ['filesystem-directories', browsePath ?? 'home'],
+    queryFn: () => api.listDirectories(browsePath),
+    enabled: open,
+  })
+  const listing = directoriesQuery.data
+
+  useEffect(() => {
+    if (open) setBrowsePath(value)
+  }, [open, value])
+
+  function choose(path: string) {
+    onChange(path)
+    setOpen(false)
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button variant="outline" type="button">Browse</Button>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Select Repository Directory</DialogTitle>
+          <DialogDescription>Choose the local git repository root for this project.</DialogDescription>
+        </DialogHeader>
+        <div className="directory-browser">
+          <div className="directory-browser__toolbar">
+            <Button
+              variant="outline"
+              type="button"
+              disabled={!listing?.parent_path || directoriesQuery.isFetching}
+              onClick={() => setBrowsePath(listing?.parent_path ?? null)}
+            >
+              <ChevronUp className="size-4" />
+              Up
+            </Button>
+            <code>{listing?.path ?? browsePath ?? 'Home'}</code>
+          </div>
+          {directoriesQuery.error && <p className="error-text">{directoriesQuery.error.message}</p>}
+          {directoriesQuery.isLoading && <Skeleton className="directory-browser__skeleton" />}
+          {listing && (
+            <div className="directory-browser__list">
+              {listing.directories.map((directory) => (
+                <button
+                  className="directory-row"
+                  key={directory.path}
+                  type="button"
+                  onClick={() => setBrowsePath(directory.path)}
+                >
+                  <Folder className="size-4" />
+                  <span>{directory.name}</span>
+                  <small>{directory.path}</small>
+                </button>
+              ))}
+              {listing.directories.length === 0 && <div className="empty">No child directories</div>}
+            </div>
+          )}
+        </div>
+        <DialogFooter>
+          <Button variant="outline" type="button" onClick={() => setOpen(false)}>Cancel</Button>
+          <Button type="button" disabled={!listing?.path} onClick={() => listing?.path && choose(listing.path)}>
+            Use This Directory
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -478,6 +762,7 @@ function Board({
   const items = itemsQuery.data ?? []
   const moveMutation = useMutation({ mutationFn: ({ id, status }: { id: number; status: WorkItemStatus }) => api.moveWorkItem(id, status) })
   const startMutation = useMutation({ mutationFn: api.startImplementation })
+  const answerQuestionsMutation = useMutation({ mutationFn: ({ id, answer }: { id: number; answer: string }) => api.answerQuestions(id, answer) })
 
   const byColumn = useMemo(() => {
     const grouped = Object.fromEntries(COLUMNS.map((column) => [column.id, [] as WorkItem[]])) as Record<BoardColumnId, WorkItem[]>
@@ -508,6 +793,16 @@ function Board({
     } finally {
       setDraggingId(null)
       setDragOver(null)
+    }
+  }
+
+  async function answerQuestions(ticketId: number, answer: string) {
+    try {
+      await answerQuestionsMutation.mutateAsync({ id: ticketId, answer })
+      onChanged(ticketId)
+    } catch (error) {
+      onError(error instanceof Error ? error.message : 'Answer failed')
+      throw error
     }
   }
 
@@ -552,6 +847,7 @@ function Board({
                     setDraggingId(null)
                     setDragOver(null)
                   }}
+                  onAnswerQuestions={(answer) => answerQuestions(ticket.id, answer)}
                 />
               ))}
               {byColumn[column.id].length === 0 && <div className="empty">{column.empty}</div>}
@@ -568,33 +864,25 @@ function CreateTicket({ projectId, onCreated }: { projectId: number; onCreated: 
   const [open, setOpen] = useState(false)
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
-  const [priority, setPriority] = useState<Priority>('medium')
-  const createMutation = useMutation({ mutationFn: () => api.createWorkItem(projectId, { title, description, priority }) })
+  const createMutation = useMutation({ mutationFn: () => api.createWorkItem(projectId, { title, description }) })
 
   async function submit(event: FormEvent) {
     event.preventDefault()
     const ticket = await createMutation.mutateAsync()
     setTitle('')
     setDescription('')
-    setPriority('medium')
     setOpen(false)
     onCreated(ticket)
   }
 
-  if (!open) return <button className="primary-btn" onClick={() => setOpen(true)}>New Ticket</button>
+  if (!open) return <Button type="button" onClick={() => setOpen(true)}>New Ticket</Button>
 
   return (
     <form className="inline-create" onSubmit={submit}>
-      <input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Ticket title" required />
-      <select value={priority} onChange={(event) => setPriority(event.target.value as Priority)}>
-        <option value="low">Low</option>
-        <option value="medium">Medium</option>
-        <option value="high">High</option>
-        <option value="critical">Critical</option>
-      </select>
-      <input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Short description" />
-      <button className="primary-btn" disabled={createMutation.isPending}>Create</button>
-      <button className="ghost-btn" type="button" onClick={() => setOpen(false)}>Cancel</button>
+      <Input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="Ticket title" required />
+      <Input value={description} onChange={(event) => setDescription(event.target.value)} placeholder="Short description" />
+      <Button type="submit" disabled={createMutation.isPending}>Create</Button>
+      <Button variant="outline" type="button" onClick={() => setOpen(false)}>Cancel</Button>
     </form>
   )
 }
@@ -605,21 +893,39 @@ function TicketCard({
   onOpen,
   onDragStart,
   onDragEnd,
+  onAnswerQuestions,
 }: {
   ticket: WorkItem
   dragging: boolean
   onOpen: () => void
   onDragStart: () => void
   onDragEnd: () => void
+  onAnswerQuestions: (answer: string) => Promise<void>
 }) {
-  const priorityStyle = PRIORITY_STYLES[ticket.priority]
+  const [answer, setAnswer] = useState('')
+  const [submittingAnswer, setSubmittingAnswer] = useState(false)
   const active = ticket.status === 'in_development' || ticket.status === 'agent_review'
   const blocked = ticket.status === 'blocked'
   const cardPhase = taskPhase(ticket)
+  const pendingQuestions = ticket.pending_human_input?.type === 'questions' ? ticket.pending_human_input.questions : []
+
+  async function submitAnswer(event: FormEvent) {
+    event.preventDefault()
+    event.stopPropagation()
+    if (!answer.trim()) return
+    setSubmittingAnswer(true)
+    try {
+      await onAnswerQuestions(answer.trim())
+      setAnswer('')
+    } finally {
+      setSubmittingAnswer(false)
+    }
+  }
+
   return (
     <article
-      className={`card ${dragging ? 'card--dragging' : ''} ${active ? 'card--agent' : ''} ${blocked ? 'card--blocked' : ''}`}
-      draggable
+      className={`card ${dragging ? 'card--dragging' : ''} ${active ? 'card--agent' : ''} ${blocked ? 'card--blocked' : ''} ${pendingQuestions.length > 0 ? 'card--hitl' : ''}`}
+      draggable={pendingQuestions.length === 0}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
       onClick={onOpen}
@@ -627,7 +933,7 @@ function TicketCard({
       {(active || blocked) && <div className="agent-strip"><div className="agent-strip__fill" /></div>}
       <div className="card__head">
         <span className="ticket-id">TICKET-{ticket.id}</span>
-        <span className={priorityStyle.className}>{priorityStyle.label}</span>
+        <UIBadge variant={blocked ? 'destructive' : active ? 'default' : 'secondary'}>{STATUS_LABELS[ticket.status]}</UIBadge>
       </div>
       <h3 className="card__title">{ticket.title}</h3>
       <p className="card__desc">{ticket.description || 'No description provided.'}</p>
@@ -635,8 +941,39 @@ function TicketCard({
         <span className="agent-dot" />
         {ticket.current_agent_status || ticket.latest_event_summary || cardPhase.label}
       </div>
+      {pendingQuestions.length > 0 && (
+        <form
+          className="hitl-card"
+          onSubmit={submitAnswer}
+          onClick={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <div className="hitl-card__head">
+            <strong>Agent Needs Input</strong>
+            <span>{pendingQuestions.length} question{pendingQuestions.length === 1 ? '' : 's'}</span>
+          </div>
+          <ul>
+            {pendingQuestions.map((question, index) => (
+              <li key={`${ticket.id}-question-${index}`}>{question}</li>
+            ))}
+          </ul>
+          <Textarea
+            value={answer}
+            onChange={(event) => setAnswer(event.target.value)}
+            placeholder="Answer so agents can continue"
+            rows={3}
+          />
+          <div className="action-row compact">
+            <Button disabled={!answer.trim() || submittingAnswer} type="submit">
+              Answer & Resume
+            </Button>
+            <Button variant="outline" type="button" onClick={onOpen}>
+              Open Details
+            </Button>
+          </div>
+        </form>
+      )}
       <div className="card__foot">
-        <span className="tag">{STATUS_LABELS[ticket.status]}</span>
         <span className="badge-row">
           <Badge label="C" value={ticket.comment_count} />
           <Badge label="F" value={ticket.review_finding_count} danger={ticket.open_blocking_finding_count > 0} />
@@ -707,11 +1044,13 @@ function useTicketSse(workItemId: number, projectId: number | undefined, onError
 function TicketDetail({
   workItemId,
   onBack,
+  onProjectResolved,
   onChanged,
   onError,
 }: {
   workItemId: number
   onBack: () => void
+  onProjectResolved: (projectId: number) => void
   onChanged: (ticket: WorkItem) => void
   onError: (message: string) => void
 }) {
@@ -720,13 +1059,16 @@ function TicketDetail({
   const ticket = ticketQuery.data
   useTicketSse(workItemId, ticket?.project_id, onError)
 
+  useEffect(() => {
+    if (ticket) onProjectResolved(ticket.project_id)
+  }, [onProjectResolved, ticket])
+
   const commentsQuery = useQuery({ queryKey: ['comments', workItemId], queryFn: () => api.listComments(workItemId) })
   const eventsQuery = useQuery({ queryKey: ['events', workItemId], queryFn: () => api.listEvents(workItemId) })
   const findingsQuery = useQuery({ queryKey: ['findings', workItemId], queryFn: () => api.listReviewFindings(workItemId) })
   const decisionsQuery = useQuery({ queryKey: ['decisions', workItemId], queryFn: () => api.listDecisions(workItemId) })
   const runsQuery = useQuery({ queryKey: ['runs', workItemId], queryFn: () => api.listAgentRuns(workItemId) })
   const filesQuery = useQuery({ queryKey: ['files', workItemId], queryFn: () => api.listFileChanges(workItemId) })
-  const testsQuery = useQuery({ queryKey: ['tests', workItemId], queryFn: () => api.listTestRuns(workItemId) })
   const [brief, setBrief] = useState('')
   const [comment, setComment] = useState('')
   const [approvalComment, setApprovalComment] = useState('')
@@ -764,7 +1106,6 @@ function TicketDetail({
   const decisions = decisionsQuery.data ?? []
   const runs = runsQuery.data ?? []
   const files = filesQuery.data ?? []
-  const tests = testsQuery.data ?? []
   const activeRun = runs.find((run) => run.status === 'running' || run.status === 'queued')
   const trace = buildExecutionTrace(events)
   const transcript = buildTranscript(comments, decisions, events)
@@ -774,9 +1115,9 @@ function TicketDetail({
       <PageHead
         title={ticket.title}
         subtitle={`TICKET-${ticket.id} · ${STATUS_LABELS[ticket.status]} · review round ${ticket.review_round}/${ticket.max_review_rounds}`}
-        action={<button className="ghost-btn" onClick={onBack}>Back to Board</button>}
+        action={<Button variant="outline" type="button" onClick={onBack}>Back to Board</Button>}
       />
-      <TaskHero ticket={ticket} activeRun={activeRun} trace={trace} findings={findings} files={files} tests={tests} />
+      <TaskHero ticket={ticket} activeRun={activeRun} trace={trace} findings={findings} files={files} />
       <div className="ticket-layout">
         <div className="ticket-main">
           <HumanGate
@@ -792,10 +1133,7 @@ function TicketDetail({
             onApproveDone={() => handleMutation(approveDone, onChanged)}
             onReject={() => handleMutation(reject, onChanged)}
             onCancelRun={() => activeRun && cancelRun.mutate(activeRun.id)}
-            onReset={() => {
-              if (!window.confirm('Reset this task and clear all agent-generated work data? Human comments and the execution brief will remain.')) return
-              handleMutation(resetAgenticWork, onChanged)
-            }}
+            onReset={() => handleMutation(resetAgenticWork, onChanged)}
           />
 
           <Panel title="Run Progress" aside={executionSummaryFromTrace(trace)}>
@@ -803,10 +1141,10 @@ function TicketDetail({
           </Panel>
 
           <Panel title="Execution Brief" aside={ticket.brief_approved_at ? `Approved ${formatDate(ticket.brief_approved_at)}` : 'Not approved'}>
-            <textarea className="brief-editor" value={brief} onChange={(event) => setBrief(event.target.value)} rows={12} placeholder={briefPlaceholder} />
+            <Textarea className="brief-editor" value={brief} onChange={(event) => setBrief(event.target.value)} rows={12} placeholder={briefPlaceholder} />
             <div className="action-row">
-              <button className="primary-btn" onClick={() => handleMutation(saveBrief, onChanged)}>Save Brief</button>
-              <button className="ghost-btn" disabled={!brief.trim()} onClick={() => handleMutation(approveBrief, onChanged)}>Approve Brief</button>
+              <Button type="button" onClick={() => handleMutation(saveBrief, onChanged)}>Save Brief</Button>
+              <Button variant="outline" type="button" disabled={!brief.trim()} onClick={() => handleMutation(approveBrief, onChanged)}>Approve Brief</Button>
             </div>
           </Panel>
 
@@ -821,8 +1159,8 @@ function TicketDetail({
                 })
               }}
             >
-              <textarea value={comment} onChange={(event) => setComment(event.target.value)} rows={3} placeholder="Add human context, feedback, or approval notes" required />
-              <button className="primary-btn" disabled={!comment.trim()}>Add Comment</button>
+              <Textarea value={comment} onChange={(event) => setComment(event.target.value)} rows={3} placeholder="Add human context, feedback, or approval notes" required />
+              <Button type="submit" disabled={!comment.trim()}>Add Comment</Button>
             </form>
             <AgentTranscript items={transcript} />
           </Panel>
@@ -839,7 +1177,7 @@ function TicketDetail({
 
         <aside className="ticket-side">
           <Panel title="Artifacts" aside="live state">
-            <ArtifactRail ticket={ticket} trace={trace} files={files} tests={tests} findings={findings} />
+            <ArtifactRail ticket={ticket} trace={trace} files={files} findings={findings} />
           </Panel>
           <Panel title="Review Findings" aside={`${findings.filter((finding) => finding.status === 'open').length} open`}>
             <FindingList findings={findings} onChanged={() => invalidateTicket(queryClient, workItemId, ticket.project_id)} onError={onError} />
@@ -849,9 +1187,6 @@ function TicketDetail({
           </Panel>
           <Panel title="Files Changed" aside={`${files.length} files`}>
             <FileList files={files} />
-          </Panel>
-          <Panel title="Test Runs" aside={`${tests.length} runs`}>
-            <TestRunList tests={tests} />
           </Panel>
         </aside>
       </div>
@@ -865,23 +1200,20 @@ function TaskHero({
   trace,
   findings,
   files,
-  tests,
 }: {
   ticket: WorkItem
   activeRun?: AgentRun
   trace: ExecutionTraceStep[]
   findings: ReviewFinding[]
   files: FileChange[]
-  tests: TestRun[]
 }) {
   const phase = taskPhase(ticket, activeRun)
   const lastStep = trace.length > 0 ? trace[trace.length - 1] : null
   const openBlockers = findings.filter((finding) => finding.status === 'open' && finding.blocking).length
-  const latestTest = tests.length > 0 ? tests[tests.length - 1] : null
   return (
     <section className={`task-hero task-hero--${phase.tone}`}>
       <div className="task-hero__copy">
-        <span className="task-hero__eyebrow">TICKET-{ticket.id} · {ticket.priority.toUpperCase()}</span>
+        <span className="task-hero__eyebrow">TICKET-{ticket.id} · {STATUS_LABELS[ticket.status]}</span>
         <h2>{phase.label}</h2>
         <p>{phase.detail}</p>
         <div className="task-hero__now">
@@ -900,7 +1232,6 @@ function TaskHero({
         <HeroSignal label="Trace Steps" value={trace.length.toString()} />
         <HeroSignal label="Files" value={files.length.toString()} />
         <HeroSignal label="Open Blockers" value={openBlockers.toString()} danger={openBlockers > 0} />
-        <HeroSignal label="Latest Test" value={latestTest?.status ?? 'none'} />
       </div>
     </section>
   )
@@ -946,33 +1277,49 @@ function HumanGate({
           <p>{gate.body}</p>
         </div>
         {activeRun && (
-          <button className="danger-btn" onClick={onCancelRun}>
+          <Button variant="destructive" type="button" onClick={onCancelRun}>
             Cancel Run #{activeRun.id}
-          </button>
+          </Button>
         )}
       </div>
       {ticket.status === 'human_review' ? (
         <div className="human-review-box">
-          <input value={approvalComment} onChange={(event) => setApprovalComment(event.target.value)} placeholder="Optional approval note" />
+          <Input value={approvalComment} onChange={(event) => setApprovalComment(event.target.value)} placeholder="Optional approval note" />
           <div className="action-row compact">
-            <button className="primary-btn success" onClick={onApproveDone}>Approve Done</button>
+            <Button variant="success" type="button" onClick={onApproveDone}>Approve Done</Button>
           </div>
-          <textarea value={rejectComment} onChange={(event) => setRejectComment(event.target.value)} placeholder="Required rejection reason" rows={3} />
-          <button className="danger-btn" disabled={!rejectComment.trim()} onClick={onReject}>
+          <Textarea value={rejectComment} onChange={(event) => setRejectComment(event.target.value)} placeholder="Required rejection reason" rows={3} />
+          <Button variant="destructive" type="button" disabled={!rejectComment.trim()} onClick={onReject}>
             Reject and Revise
-          </button>
+          </Button>
         </div>
       ) : (
         <div className="action-row">
           {canStart && (
-            <button className="primary-btn" disabled={startPending} onClick={onStart}>
+            <Button type="button" disabled={startPending} onClick={onStart}>
               {ticket.status === 'blocked' ? 'Resume Work' : 'Start Work'}
-            </button>
+            </Button>
           )}
           {canReset && (
-            <button className="ghost-btn" disabled={resetPending || Boolean(activeRun)} onClick={onReset}>
-              Reset Agent Work
-            </button>
+            <AlertDialog>
+              <AlertDialogTrigger asChild>
+                <Button variant="outline" type="button" disabled={resetPending || Boolean(activeRun)}>
+                  Reset Agent Work
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>Reset agent work?</AlertDialogTitle>
+                  <AlertDialogDescription>
+                    This clears all agent-generated runs, events, findings, decisions, file changes, and system notes. Human comments and the execution brief remain.
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel>Cancel</AlertDialogCancel>
+                  <AlertDialogAction onClick={onReset}>Reset Agent Work</AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
           )}
         </div>
       )}
@@ -1018,16 +1365,13 @@ function ArtifactRail({
   ticket,
   trace,
   files,
-  tests,
   findings,
 }: {
   ticket: WorkItem
   trace: ExecutionTraceStep[]
   files: FileChange[]
-  tests: TestRun[]
   findings: ReviewFinding[]
 }) {
-  const latestTest = tests.length > 0 ? tests[tests.length - 1] : null
   const openFindings = findings.filter((finding) => finding.status === 'open').length
   const openBlockers = findings.filter((finding) => finding.status === 'open' && finding.blocking).length
   return (
@@ -1038,7 +1382,6 @@ function ArtifactRail({
       <ArtifactCard title="Plan Review" status={statusForNode(trace, 'codex_plan_review')} detail={messageForNode(trace, 'codex_plan_review') || 'Waiting for critique'} />
       <ArtifactCard title="Implementation" status={statusForNode(trace, 'claude_development')} detail={messageForNode(trace, 'claude_development') || 'No implementation run yet'} />
       <ArtifactCard title="Files" status={files.length > 0 ? 'success' : 'pending'} detail={`${files.length} changed file${files.length === 1 ? '' : 's'}`} />
-      <ArtifactCard title="Tests" status={latestTest ? statusForTest(latestTest.status) : statusForNode(trace, 'run_tests')} detail={latestTest ? `${latestTest.status} · exit ${latestTest.exit_code ?? 'n/a'}` : 'No test run recorded'} />
       <ArtifactCard title="Review" status={openBlockers > 0 ? 'attention' : statusForNode(trace, 'agent_review')} detail={openBlockers > 0 ? `${openBlockers} blocking finding${openBlockers === 1 ? '' : 's'}` : `${openFindings} open finding${openFindings === 1 ? '' : 's'}`} />
     </div>
   )
@@ -1182,13 +1525,6 @@ function statusForNode(trace: ExecutionTraceStep[], nodeId: string): ArtifactSta
 
 function messageForNode(trace: ExecutionTraceStep[], nodeId: string) {
   return latestStepForNode(trace, nodeId)?.message ?? ''
-}
-
-function statusForTest(status: TestRun['status']): ArtifactStatus {
-  if (status === 'passed') return 'success'
-  if (status === 'failed') return 'error'
-  if (status === 'running') return 'running'
-  return 'skipped'
 }
 
 function isExecutionPayloadStatus(status: string): status is ExecutionPayloadStatus {
@@ -1374,8 +1710,8 @@ function FindingList({ findings, onChanged, onError }: { findings: ReviewFinding
           {finding.suggested_fix && <p className="suggested-fix">Fix: {finding.suggested_fix}</p>}
           {finding.status === 'open' && (
             <div className="action-row compact">
-              <button className="ghost-btn" onClick={() => resolve.mutate(finding.id, { onError: (error) => onError(error.message) })}>Resolve</button>
-              <button className="ghost-btn" onClick={() => dismiss.mutate(finding.id, { onError: (error) => onError(error.message) })}>Dismiss</button>
+              <Button variant="outline" type="button" onClick={() => resolve.mutate(finding.id, { onError: (error) => onError(error.message) })}>Resolve</Button>
+              <Button variant="outline" type="button" onClick={() => dismiss.mutate(finding.id, { onError: (error) => onError(error.message) })}>Dismiss</Button>
             </div>
           )}
         </div>
@@ -1413,24 +1749,6 @@ function FileList({ files }: { files: FileChange[] }) {
           <code>{file.file_path}</code>
           <span className="mini-badge">{file.change_type}</span>
         </div>
-      ))}
-    </div>
-  )
-}
-
-function TestRunList({ tests }: { tests: TestRun[] }) {
-  if (tests.length === 0) return <p className="muted">No test runs yet.</p>
-  return (
-    <div className="stack-list">
-      {tests.map((test) => (
-        <details className="test-run" key={test.id}>
-          <summary>
-            <span>{test.command}</span>
-            <span className={`mini-badge mini-badge--${test.status}`}>{test.status}</span>
-          </summary>
-          <pre>{test.stdout || test.stderr || 'No output captured.'}</pre>
-          <div className="meta-line">Exit code: {test.exit_code ?? 'n/a'} · {formatDate(test.completed_at)}</div>
-        </details>
       ))}
     </div>
   )
@@ -1485,27 +1803,18 @@ function PageHead({ title, subtitle, action }: { title: string; subtitle: string
 
 function Panel({ title, aside, children }: { title: string; aside?: string; children: ReactNode }) {
   return (
-    <section className="panel">
+    <Card className="panel">
       <div className="panel__head">
         <h2>{title}</h2>
         {aside && <span>{aside}</span>}
       </div>
       {children}
-    </section>
-  )
-}
-
-function Info({ label, value, wide = false }: { label: string; value: string; wide?: boolean }) {
-  return (
-    <div className={`info ${wide ? 'info--wide' : ''}`}>
-      <span>{label}</span>
-      <strong>{value}</strong>
-    </div>
+    </Card>
   )
 }
 
 function Badge({ label, value, danger = false }: { label: string; value: number; danger?: boolean }) {
-  return <span className={`count-badge ${danger ? 'count-badge--danger' : ''}`}>{label}:{value}</span>
+  return <UIBadge variant={danger ? 'destructive' : 'outline'}>{label}:{value}</UIBadge>
 }
 
 function Metric({ label, value }: { label: string; value: number }) {
@@ -1527,7 +1836,7 @@ function EmptyState({ title, body }: { title: string; body: string }) {
 }
 
 function SkeletonCard() {
-  return <div className="skeleton-card" />
+  return <Skeleton className="skeleton-card" />
 }
 
 export default App

@@ -24,21 +24,23 @@ from app.models import (
     FindingStatus,
     Project,
     ReviewFinding,
-    TestRun,
     TicketComment,
+    WorkflowInterruptStatus,
     WorkItem,
     WorkItemStatus,
     utcnow,
 )
 from app.schemas import (
     AgentDecisionRead,
-    AgentEventCreate,
     AgentEventRead,
     AgentRunRead,
+    AnswerQuestionsRequest,
     ApprovalRequest,
     CommentCreate,
     CommentRead,
+    DirectoryListingRead,
     FileChangeRead,
+    ProjectBranchesRead,
     ProjectCreate,
     ProjectRead,
     ProjectSummary,
@@ -46,7 +48,6 @@ from app.schemas import (
     RejectRequest,
     ReviewFindingRead,
     StartImplementationResponse,
-    TestRunRead,
     WorkItemCreate,
     WorkItemMove,
     WorkItemRead,
@@ -60,15 +61,18 @@ from app.services import (
     create_graph_event,
     ensure_not_done_transition,
     get_agent_run_or_404,
+    get_pending_workflow_interrupt,
     get_project_or_404,
     get_review_finding_or_404,
     get_work_item_or_404,
+    list_filesystem_directories,
+    list_project_branches,
     project_to_summary,
     reset_agentic_work,
     validate_ready_for_implementation,
     work_item_to_read,
 )
-from app.workflow import execute_workflow
+from app.workflow import execute_workflow, resume_workflow
 
 
 @asynccontextmanager
@@ -94,6 +98,11 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/filesystem/directories", response_model=DirectoryListingRead)
+def list_directories(path: str | None = None) -> DirectoryListingRead:
+    return list_filesystem_directories(path)
+
+
 @app.get("/projects", response_model=list[ProjectSummary])
 def list_projects(db: Session = Depends(get_db)) -> list[ProjectSummary]:
     projects = db.scalars(select(Project).order_by(Project.created_at.desc())).all()
@@ -114,6 +123,12 @@ def get_project(project_id: int, db: Session = Depends(get_db)) -> Project:
     return get_project_or_404(db, project_id)
 
 
+@app.get("/projects/{project_id}/branches", response_model=ProjectBranchesRead)
+def get_project_branches(project_id: int, db: Session = Depends(get_db)) -> ProjectBranchesRead:
+    project = get_project_or_404(db, project_id)
+    return ProjectBranchesRead(branches=list_project_branches(project))
+
+
 @app.patch("/projects/{project_id}", response_model=ProjectRead)
 def update_project(project_id: int, payload: ProjectUpdate, db: Session = Depends(get_db)) -> Project:
     project = get_project_or_404(db, project_id)
@@ -130,7 +145,7 @@ def list_work_items(project_id: int, db: Session = Depends(get_db)) -> list[Work
     items = db.scalars(
         select(WorkItem)
         .where(WorkItem.project_id == project_id)
-        .order_by(WorkItem.status, WorkItem.sort_order, WorkItem.created_at)
+        .order_by(WorkItem.status, WorkItem.created_at)
     ).all()
     return [work_item_to_read(db, item) for item in items]
 
@@ -232,8 +247,6 @@ def move_work_item(work_item_id: int, payload: WorkItemMove, db: Session = Depen
     if payload.status == WorkItemStatus.IN_DEVELOPMENT:
         validate_ready_for_implementation(item)
     item.status = payload.status
-    if payload.sort_order is not None:
-        item.sort_order = payload.sort_order
     db.commit()
     create_event(db, item.id, "moved", f"Moved to {payload.status.value.replace('_', ' ')}")
     db.refresh(item)
@@ -270,11 +283,45 @@ def start_implementation(
     assert_no_active_agent_run(db, work_item_id)
     item.status = WorkItemStatus.IN_DEVELOPMENT
     item.current_agent_status = "Implementation queued"
+    item.workflow_thread_id = None
     db.commit()
     create_event(db, item.id, "workflow_started", "Implementation queued", current_agent_status="Implementation queued")
     background_tasks.add_task(execute_workflow, work_item_id)
     db.refresh(item)
     return StartImplementationResponse(work_item=work_item_to_read(db, item), message="Implementation queued")
+
+
+@app.post("/work-items/{work_item_id}/answer-questions", response_model=WorkItemRead)
+def answer_questions(
+    work_item_id: int,
+    payload: AnswerQuestionsRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> WorkItemRead:
+    item = get_work_item_or_404(db, work_item_id)
+    interrupt = get_pending_workflow_interrupt(db, work_item_id, "questions")
+    if interrupt is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No pending questions for this ticket")
+    assert_no_active_agent_run(db, work_item_id)
+
+    create_comment(db, item.id, payload.answer, author_type=CommentAuthorType.HUMAN)
+    interrupt.status = WorkflowInterruptStatus.ANSWERED
+    interrupt.response_json = {"answer": payload.answer}
+    interrupt.answered_at = utcnow()
+    item.status = WorkItemStatus.IN_DEVELOPMENT
+    item.current_agent_status = "Answer received · resuming workflow"
+    db.commit()
+    create_event(
+        db,
+        item.id,
+        "questions_answered",
+        "Human answered pending agent questions; workflow queued to resume",
+        severity=EventSeverity.SUCCESS,
+        current_agent_status="Answer received · resuming workflow",
+    )
+    background_tasks.add_task(resume_workflow, work_item_id, payload.answer)
+    db.refresh(item)
+    return work_item_to_read(db, item)
 
 
 @app.post("/work-items/{work_item_id}/approve-done", response_model=WorkItemRead)
@@ -393,21 +440,6 @@ def list_events(work_item_id: int, db: Session = Depends(get_db)) -> list[AgentE
     )
 
 
-@app.post("/work-items/{work_item_id}/events", response_model=AgentEventRead, status_code=status.HTTP_201_CREATED)
-def add_event(work_item_id: int, payload: AgentEventCreate, db: Session = Depends(get_db)) -> AgentEvent:
-    get_work_item_or_404(db, work_item_id)
-    return create_event(
-        db,
-        work_item_id,
-        payload.event_type,
-        payload.message,
-        severity=payload.severity,
-        agent_run_id=payload.agent_run_id,
-        payload_json=payload.payload_json,
-        current_agent_status=payload.message,
-    )
-
-
 @app.get("/work-items/{work_item_id}/events/stream")
 async def stream_events(work_item_id: int, request: Request) -> StreamingResponse:
     async def event_generator():
@@ -503,14 +535,6 @@ def cancel_agent_run(agent_run_id: int, db: Session = Depends(get_db)) -> AgentR
         agent_run_id=run.id,
     )
     return run
-
-
-@app.get("/work-items/{work_item_id}/test-runs", response_model=list[TestRunRead])
-def list_test_runs(work_item_id: int, db: Session = Depends(get_db)) -> list[TestRun]:
-    get_work_item_or_404(db, work_item_id)
-    return list(
-        db.scalars(select(TestRun).where(TestRun.work_item_id == work_item_id).order_by(TestRun.created_at.desc())).all()
-    )
 
 
 @app.get("/work-items/{work_item_id}/file-changes", response_model=list[FileChangeRead])

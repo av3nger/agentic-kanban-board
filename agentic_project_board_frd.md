@@ -23,13 +23,12 @@ The application is a local single-user system.
 The operator can:
 
 - create projects
-- configure a repository path, base branch, and test command
+- configure a repository path and base branch
 - create tickets manually
 - write or generate a simple execution brief
 - approve a ticket for development
 - start Claude implementation from the board
 - see live agent activity on the card and ticket
-- run tests
 - send the result to Codex for review
 - see structured review findings
 - see a short decision overview for the ticket
@@ -93,7 +92,6 @@ Initial workflow can be explicit Python services:
 ```txt
 start_implementation(work_item_id)
 run_claude(work_item_id)
-run_tests(work_item_id)
 run_codex_review(work_item_id)
 route_after_review(work_item_id)
 ```
@@ -166,7 +164,7 @@ route_after_review(work_item_id)
 
 ```txt
 1. Operator creates a project.
-2. Operator configures repo path, base branch, and test command.
+2. Operator configures repo path and base branch.
 3. Operator creates a ticket.
 4. Operator writes a concise execution brief.
 5. Operator approves the ticket for development.
@@ -174,12 +172,11 @@ route_after_review(work_item_id)
 7. System creates a branch and git worktree.
 8. Claude implements the ticket.
 9. System captures live events, logs, file changes, and summary.
-10. System runs configured tests.
-11. Codex reviews the diff against the execution brief.
-12. Review findings and agent decisions appear on the ticket.
-13. If review fails and revision rounds remain, Claude revises.
-14. If review passes, the ticket moves to Human Review.
-15. Operator approves to Done or rejects back to In Development with a comment.
+10. Codex reviews the diff against the execution brief.
+11. Review findings and agent decisions appear on the ticket.
+12. If review fails and revision rounds remain, Claude revises.
+13. If review passes, the ticket moves to Human Review.
+14. Operator approves to Done or rejects back to In Development with a comment.
 ```
 
 ---
@@ -483,14 +480,13 @@ Claude receives:
 - approved execution brief
 - relevant ticket comments
 - previous Codex findings if this is a revision
-- test command
 
 Claude should produce:
 
 - implementation summary
 - files changed summary
 - commands run
-- tests run if any
+- checks run if any
 - unresolved issues
 - decisions made
 
@@ -502,7 +498,7 @@ Codex receives:
 - ticket title/description
 - implementation summary
 - git diff
-- test output
+- implementation context and diff
 
 Codex should return structured JSON:
 
@@ -648,23 +644,6 @@ Fields:
 - `created_at`
 - `updated_at`
 
-### `test_runs`
-
-Fields:
-
-- `id`
-- `work_item_id`
-- `agent_run_id` nullable
-- `command`
-- `status` enum: `running`, `passed`, `failed`, `skipped`
-- `stdout` nullable
-- `stderr` nullable
-- `exit_code` nullable
-- `started_at` nullable
-- `completed_at` nullable
-- `created_at`
-- `updated_at`
-
 ### `file_changes`
 
 Fields:
@@ -726,9 +705,8 @@ Fields:
 - `GET /work-items/{work_item_id}/agent-runs`
 - `POST /agent-runs/{agent_run_id}/cancel`
 
-### Test/File APIs
+### File APIs
 
-- `GET /work-items/{work_item_id}/test-runs`
 - `GET /work-items/{work_item_id}/file-changes`
 
 ---
@@ -755,7 +733,6 @@ Fields:
 - project type
 - repo path
 - base branch
-- test command
 - worktree root
 
 ### Board View
@@ -792,7 +769,6 @@ Use a simple layout with sections:
 5. Review Findings
 6. Decisions
 7. Files Changed
-8. Test Runs
 
 ### Overview Section
 
@@ -837,12 +813,6 @@ Shows grouped agent decisions.
 ### Files Changed Section
 
 Shows changed file list and summaries.
-
-### Test Runs Section
-
-Shows command, status, output, and exit code.
-
----
 
 ## 19. Workflow Details
 
@@ -916,7 +886,7 @@ If rejected:
 - create migrations
 - create model
 - create CRUD endpoints
-- support repo path, base branch, test command, and worktree root
+- support repo path and base branch
 
 ### Frontend
 
@@ -934,7 +904,7 @@ If rejected:
 ### Manual Validation
 
 1. Create project.
-2. Configure repo path/base branch/test command.
+2. Configure repo path/base branch.
 3. Reload and confirm settings persist.
 
 ### Pass
@@ -1271,53 +1241,14 @@ Code changes are opaque.
 
 ---
 
-# Task 10 — Test Runner
-
-**Goal:** Run configured tests after implementation.
-
-### Backend
-
-- implement `test_runs`
-- run project test command in worktree
-- capture stdout/stderr/exit code
-- emit events
-
-### Frontend
-
-- add Test Runs section
-- show pass/fail status on card
-
-### Tests
-
-- run passing command
-- run failing command
-- capture output
-- handle missing test command as skipped
-
-### Manual Validation
-
-1. Configure test command.
-2. Run implementation.
-3. Confirm tests run and result appears.
-
-### Pass
-
-Test results are visible and ticket-linked.
-
-### Fail
-
-Review happens without deterministic test context.
-
----
-
-# Task 11 — Codex Review Worker
+# Task 10 — Codex Review Worker
 
 **Goal:** Review Claude’s diff against the brief.
 
 ### Backend
 
 - create Codex worker wrapper
-- build review prompt from brief, diff, summary, and test output
+- build review prompt from brief, diff, and summary
 - require structured JSON response
 - parse review output
 - create review findings
@@ -1646,4 +1577,3 @@ Ready → In Development → Agent Review → Human Review → Done
 ```
 
 with visible live events, review findings, decisions, file changes, comments, and human approval.
-

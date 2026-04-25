@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -20,12 +21,19 @@ from app.models import (
     FindingStatus,
     Project,
     ReviewFinding,
-    TestRun,
     TicketComment,
+    WorkflowInterrupt,
+    WorkflowInterruptStatus,
     WorkItem,
     WorkItemStatus,
 )
-from app.schemas import ProjectSummary, WorkItemRead
+from app.schemas import (
+    DirectoryEntryRead,
+    DirectoryListingRead,
+    PendingHumanInputRead,
+    ProjectSummary,
+    WorkItemRead,
+)
 
 
 def get_project_or_404(db: Session, project_id: int) -> Project:
@@ -114,7 +122,50 @@ def work_item_to_read(db: Session, work_item: WorkItem) -> WorkItemRead:
             AgentDecision.blocking.is_(True),
         ),
     )
+    read.pending_human_input = pending_human_input_for_work_item(db, work_item.id)
     return read
+
+
+def _as_string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(item).strip() for item in value if str(item).strip()]
+
+
+def pending_human_input_for_work_item(
+    db: Session, work_item_id: int
+) -> PendingHumanInputRead | None:
+    interrupt = db.scalar(
+        select(WorkflowInterrupt)
+        .where(
+            WorkflowInterrupt.work_item_id == work_item_id,
+            WorkflowInterrupt.status == WorkflowInterruptStatus.PENDING,
+        )
+        .order_by(WorkflowInterrupt.created_at.desc(), WorkflowInterrupt.id.desc())
+        .limit(1)
+    )
+    if interrupt is None:
+        return None
+    payload = interrupt.payload_json or {}
+    return PendingHumanInputRead(
+        id=interrupt.id,
+        type=interrupt.interrupt_type,
+        questions=_as_string_list(payload.get("questions")),
+        payload_json=payload,
+        created_at=interrupt.created_at,
+    )
+
+
+def get_pending_workflow_interrupt(
+    db: Session, work_item_id: int, interrupt_type: str | None = None
+) -> WorkflowInterrupt | None:
+    statement = select(WorkflowInterrupt).where(
+        WorkflowInterrupt.work_item_id == work_item_id,
+        WorkflowInterrupt.status == WorkflowInterruptStatus.PENDING,
+    )
+    if interrupt_type is not None:
+        statement = statement.where(WorkflowInterrupt.interrupt_type == interrupt_type)
+    return db.scalar(statement.order_by(WorkflowInterrupt.created_at.desc(), WorkflowInterrupt.id.desc()).limit(1))
 
 
 def validate_ready_for_implementation(work_item: WorkItem) -> None:
@@ -135,9 +186,80 @@ def validate_ready_for_implementation(work_item: WorkItem) -> None:
 
 
 def get_effective_worktree_root(project: Project) -> Path:
-    if project.worktree_root and project.worktree_root.strip():
-        return Path(project.worktree_root).expanduser().resolve()
     return (Path.home() / ".agentic-project-board" / "worktrees" / f"project-{project.id}").resolve()
+
+
+def list_project_branches(project: Project) -> list[str]:
+    if not project.repo_path:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Configure a repo path before selecting a branch")
+
+    repo_path = Path(project.repo_path).expanduser().resolve()
+    if not repo_path.exists():
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Repo path does not exist: {repo_path}")
+
+    rev_parse = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if rev_parse.returncode != 0:
+        detail = (rev_parse.stderr or rev_parse.stdout or "Path is not a git repository").strip()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail)
+
+    result = subprocess.run(
+        ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes"],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "Failed to list branches").strip()
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, detail)
+
+    branches = {
+        branch.strip()
+        for branch in result.stdout.splitlines()
+        if branch.strip() and branch.strip() != "HEAD" and not branch.strip().endswith("/HEAD")
+    }
+    return sorted(branches, key=str.casefold)
+
+
+def list_filesystem_directories(path: str | None = None) -> DirectoryListingRead:
+    target = Path(path).expanduser() if path and path.strip() else Path.home()
+    try:
+        resolved = target.resolve()
+    except OSError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+
+    if not resolved.exists():
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Directory does not exist: {resolved}")
+    if not resolved.is_dir():
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Path is not a directory: {resolved}")
+
+    directories: list[DirectoryEntryRead] = []
+    try:
+        children = list(resolved.iterdir())
+    except OSError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Cannot read directory: {exc}") from exc
+
+    for child in sorted(children, key=lambda item: item.name.casefold()):
+        try:
+            if child.is_dir():
+                directories.append(DirectoryEntryRead(name=child.name, path=str(child.resolve())))
+        except OSError:
+            continue
+
+    parent = resolved.parent if resolved.parent != resolved else None
+    return DirectoryListingRead(
+        path=str(resolved),
+        parent_path=str(parent) if parent else None,
+        directories=directories,
+    )
 
 
 def create_event(
@@ -268,9 +390,11 @@ def reset_agentic_work(db: Session, work_item: WorkItem) -> WorkItem:
 
     db.query(AgentEvent).filter(AgentEvent.work_item_id == work_item.id).delete(synchronize_session=False)
     db.query(AgentDecision).filter(AgentDecision.work_item_id == work_item.id).delete(synchronize_session=False)
+    db.query(WorkflowInterrupt).filter(WorkflowInterrupt.work_item_id == work_item.id).delete(
+        synchronize_session=False
+    )
     db.query(ReviewFinding).filter(ReviewFinding.work_item_id == work_item.id).delete(synchronize_session=False)
     db.query(FileChange).filter(FileChange.work_item_id == work_item.id).delete(synchronize_session=False)
-    db.query(TestRun).filter(TestRun.work_item_id == work_item.id).delete(synchronize_session=False)
     db.query(AgentRun).filter(AgentRun.work_item_id == work_item.id).delete(synchronize_session=False)
     db.query(TicketComment).filter(
         TicketComment.work_item_id == work_item.id,
@@ -279,6 +403,7 @@ def reset_agentic_work(db: Session, work_item: WorkItem) -> WorkItem:
 
     work_item.current_agent_status = None
     work_item.latest_event_summary = None
+    work_item.workflow_thread_id = None
     work_item.review_round = 0
     work_item.branch_name = None
     work_item.worktree_path = None
