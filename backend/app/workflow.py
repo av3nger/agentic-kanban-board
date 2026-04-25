@@ -1,0 +1,2401 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import selectors
+import shlex
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+from sqlalchemy import delete, desc, select, update
+from sqlalchemy.orm import Session
+
+from app.database import SessionLocal
+from app.models import (
+    AgentRun,
+    AgentRunStatus,
+    AgentType,
+    CommentAuthorType,
+    DecisionSource,
+    DecisionType,
+    EventSeverity,
+    FileChange,
+    FileChangeType,
+    FindingSeverity,
+    FindingStatus,
+    ReviewFinding,
+    TestRun,
+    TestRunStatus,
+    TicketComment,
+    WorkItem,
+    WorkItemStatus,
+    utcnow,
+)
+from app.services import (
+    create_comment,
+    create_decision,
+    create_event,
+    create_graph_event,
+    get_effective_worktree_root,
+    validate_ready_for_implementation,
+)
+
+
+class WorkflowError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class StreamedProcessResult:
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+GRAPH_NODES = {
+    "cto_decision": "CTO Decision",
+    "guardrails": "Guardrails",
+    "prepare_worktree": "Prepare Worktree",
+    "claude_plan": "Plan",
+    "codex_plan_review": "Plan Review",
+    "questions": "Questions",
+    "claude_development": "Develop",
+    "collect_file_changes": "Collect File Changes",
+    "run_tests": "Run Tests",
+    "agent_review": "Agent Review",
+    "route_review": "Route Review",
+    "adjust": "Adjust",
+    "human_review": "Human Review",
+}
+
+CTO_ACTIONS = {
+    "prepare_worktree",
+    "plan",
+    "plan_review",
+    "ask_user",
+    "develop",
+    "collect_files",
+    "run_tests",
+    "review",
+    "adjust",
+    "human_review",
+    "block",
+}
+
+
+class WorkflowState(TypedDict, total=False):
+    work_item_id: int
+    step_count: int
+    action: str
+    guarded_action: str
+    cto_decision: dict[str, Any]
+    guardrail_reason: str
+    worktree_ready: bool
+    plan: dict[str, Any]
+    plan_review: dict[str, Any]
+    questions_pending: bool
+    developed: bool
+    claude_run_id: int
+    files_collected: bool
+    tests_done: bool
+    review: dict[str, Any]
+    blocked: bool
+    block_reason: str
+
+
+def _slugify(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
+    return slug[:48] or "ticket"
+
+
+def _truncate(value: str | None, limit: int = 100_000) -> str | None:
+    if value is None or len(value) <= limit:
+        return value
+    return value[:limit] + "\n...[truncated]"
+
+
+def _agent_timeout() -> int:
+    return int(os.getenv("AGENT_TIMEOUT_SECONDS", "1800"))
+
+
+def _fake_agents_enabled() -> bool:
+    return os.getenv("AGENTIC_FAKE_AGENTS", "").lower() in {"1", "true", "yes", "on"}
+
+
+def _env_enabled(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _command_from_env(name: str) -> list[str] | None:
+    value = os.getenv(name)
+    if not value or not value.strip():
+        return None
+    return shlex.split(value)
+
+
+def _claude_command(
+    prompt: str,
+    *,
+    command_env: str,
+    model_env: str,
+    effort_env: str,
+    default_model: str,
+    default_effort: str,
+    permission_mode: str | None = None,
+) -> list[str]:
+    override = _command_from_env(command_env)
+    if override is not None:
+        return [*override, prompt]
+
+    command = [
+        "claude",
+        "-p",
+        "--model",
+        os.getenv(model_env, default_model),
+        "--effort",
+        os.getenv(effort_env, default_effort),
+    ]
+    if permission_mode:
+        command.extend(["--permission-mode", permission_mode])
+    command.append(prompt)
+    return command
+
+
+def _codex_command(
+    prompt: str,
+    *,
+    command_env: str,
+    model_env: str,
+    effort_env: str,
+    default_model: str,
+    default_effort: str,
+    sandbox: str = "read-only",
+) -> list[str]:
+    override = _command_from_env(command_env)
+    if override is not None:
+        return [*override, prompt]
+
+    return [
+        "codex",
+        "exec",
+        "--model",
+        os.getenv(model_env, default_model),
+        "-c",
+        f'model_reasoning_effort="{os.getenv(effort_env, default_effort)}"',
+        "--sandbox",
+        sandbox,
+        "--color",
+        "never",
+        prompt,
+    ]
+
+
+def _cto_command(prompt: str) -> list[str]:
+    override = _command_from_env("CTO_COMMAND")
+    if override is not None:
+        return [*override, prompt]
+    return _claude_command(
+        prompt,
+        command_env="CTO_COMMAND",
+        model_env="CTO_MODEL",
+        effort_env="CTO_EFFORT",
+        default_model=os.getenv("CLAUDE_PLANNING_MODEL", "opus"),
+        default_effort=os.getenv("CLAUDE_PLANNING_EFFORT", "max"),
+    )
+
+
+def _claude_plan_command(prompt: str) -> list[str]:
+    return _claude_command(
+        prompt,
+        command_env="CLAUDE_PLAN_COMMAND",
+        model_env="CLAUDE_PLANNING_MODEL",
+        effort_env="CLAUDE_PLANNING_EFFORT",
+        default_model="opus",
+        default_effort="max",
+        permission_mode="plan",
+    )
+
+
+def _claude_build_command(prompt: str) -> list[str]:
+    return _claude_command(
+        prompt,
+        command_env="CLAUDE_BUILD_COMMAND",
+        model_env="CLAUDE_BUILD_MODEL",
+        effort_env="CLAUDE_BUILD_EFFORT",
+        default_model="opus",
+        default_effort="xhigh",
+    )
+
+
+def _codex_plan_review_command(prompt: str) -> list[str]:
+    return _codex_command(
+        prompt,
+        command_env="CODEX_PLAN_REVIEW_COMMAND",
+        model_env="CODEX_PLANNING_MODEL",
+        effort_env="CODEX_PLANNING_EFFORT",
+        default_model="gpt-5.5",
+        default_effort="max",
+    )
+
+
+def _codex_review_command(prompt: str) -> list[str]:
+    return _codex_command(
+        prompt,
+        command_env="CODEX_REVIEW_COMMAND",
+        model_env="CODEX_BUILD_MODEL",
+        effort_env="CODEX_BUILD_EFFORT",
+        default_model="gpt-5.5",
+        default_effort="high",
+    )
+
+
+def _run_subprocess(command: list[str], cwd: str | Path, *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            command,
+            cwd=str(cwd),
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise WorkflowError(f"Command not found: {command[0]}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise WorkflowError(f"Command timed out after {timeout} seconds: {' '.join(command)}") from exc
+
+
+def _run_shell(command: str, cwd: str | Path, *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            command,
+            cwd=str(cwd),
+            shell=True,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkflowError(f"Command timed out after {timeout} seconds: {command}") from exc
+
+
+def _format_command(command: list[str] | str) -> str:
+    if isinstance(command, str):
+        return _truncate(command, 1000) or command
+    parts = [shlex.quote(_truncate(part, 160) or part) for part in command]
+    return _truncate(" ".join(parts), 1000) or " ".join(parts)
+
+
+def _run_streamed_process(
+    db: Session,
+    work_item: WorkItem,
+    *,
+    node_id: str,
+    command: list[str] | str,
+    cwd: str | Path,
+    agent_run_id: int | None,
+    timeout: int | None,
+    shell: bool = False,
+) -> StreamedProcessResult:
+    node_label = GRAPH_NODES[node_id]
+    command_text = _format_command(command)
+    create_graph_event(
+        db,
+        work_item.id,
+        node_id,
+        node_label,
+        "running",
+        f"Running `{command_text}`",
+        agent_run_id=agent_run_id,
+        payload_json={"command": command_text, "cwd": str(cwd)},
+    )
+
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            shell=shell,
+            text=True,
+            bufsize=1,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        create_graph_event(
+            db,
+            work_item.id,
+            node_id,
+            node_label,
+            "error",
+            f"Command not found: {command[0] if isinstance(command, list) else command}",
+            severity=EventSeverity.ERROR,
+            agent_run_id=agent_run_id,
+        )
+        raise WorkflowError(
+            f"Command not found: {command[0] if isinstance(command, list) else command}"
+        ) from exc
+
+    selector = selectors.DefaultSelector()
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    pending_chunks: list[tuple[str, str]] = []
+    started = time.monotonic()
+    last_flush = started
+
+    if process.stdout is not None:
+        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+    if process.stderr is not None:
+        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+
+    def flush_output(force: bool = False) -> None:
+        nonlocal last_flush
+        if not pending_chunks:
+            return
+        combined = "".join(chunk for _, chunk in pending_chunks)
+        elapsed = time.monotonic() - last_flush
+        if not force and len(combined) < 4096 and elapsed < 0.75:
+            return
+        streams = sorted({stream for stream, _ in pending_chunks})
+        create_graph_event(
+            db,
+            work_item.id,
+            node_id,
+            node_label,
+            "output",
+            combined[-1200:].strip() or f"{node_label} emitted output",
+            agent_run_id=agent_run_id,
+            payload_json={"chunk": combined, "streams": streams},
+            current_agent_status=f"{node_label} · streaming output",
+        )
+        pending_chunks.clear()
+        last_flush = time.monotonic()
+
+    try:
+        while selector.get_map():
+            if timeout is not None and time.monotonic() - started > timeout:
+                process.kill()
+                raise WorkflowError(f"Command timed out after {timeout} seconds: {command_text}")
+            for key, _ in selector.select(timeout=0.25):
+                stream_name = key.data
+                line = key.fileobj.readline()
+                if line == "":
+                    selector.unregister(key.fileobj)
+                    continue
+                if stream_name == "stdout":
+                    stdout_parts.append(line)
+                else:
+                    stderr_parts.append(line)
+                pending_chunks.append((stream_name, line))
+                flush_output()
+        returncode = process.wait(timeout=1)
+        flush_output(force=True)
+    except Exception as exc:
+        flush_output(force=True)
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        create_graph_event(
+            db,
+            work_item.id,
+            node_id,
+            node_label,
+            "error",
+            f"{node_label} failed: {exc}",
+            severity=EventSeverity.ERROR,
+            agent_run_id=agent_run_id,
+            payload_json={"command": command_text},
+        )
+        raise
+    finally:
+        selector.close()
+
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    status = "success" if returncode == 0 else "error"
+    create_graph_event(
+        db,
+        work_item.id,
+        node_id,
+        node_label,
+        status,
+        f"{node_label} {'completed' if returncode == 0 else 'failed'} with exit code {returncode}",
+        severity=EventSeverity.SUCCESS if returncode == 0 else EventSeverity.ERROR,
+        agent_run_id=agent_run_id,
+        payload_json={"exit_code": returncode, "elapsed_ms": elapsed_ms, "command": command_text},
+    )
+    return StreamedProcessResult(
+        returncode=returncode,
+        stdout="".join(stdout_parts),
+        stderr="".join(stderr_parts),
+    )
+
+
+def _run_git(repo_path: str | Path, *args: str) -> subprocess.CompletedProcess[str]:
+    result = _run_subprocess(["git", *args], repo_path, timeout=120)
+    if result.returncode != 0:
+        raise WorkflowError((result.stderr or result.stdout or "git command failed").strip())
+    return result
+
+
+def _branch_exists(repo_path: str | Path, branch: str) -> bool:
+    result = _run_subprocess(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], repo_path, timeout=120
+    )
+    return result.returncode == 0
+
+
+def _worktree_exists(path: Path) -> bool:
+    return path.exists() and (path / ".git").exists()
+
+
+def ensure_worktree(db: Session, work_item: WorkItem) -> None:
+    project = work_item.project
+    validate_ready_for_implementation(work_item)
+
+    repo_path = Path(project.repo_path or "").expanduser().resolve()
+    if not repo_path.exists():
+        raise WorkflowError(f"Repo path does not exist: {repo_path}")
+    _run_git(repo_path, "rev-parse", "--is-inside-work-tree")
+    _run_git(repo_path, "rev-parse", "--verify", f"{project.base_branch}^{{commit}}")
+
+    slug = _slugify(work_item.title)
+    branch_name = work_item.branch_name or f"agent/{work_item.id}-{slug}"
+    worktree_root = get_effective_worktree_root(project)
+    worktree_path = Path(work_item.worktree_path or worktree_root / f"{work_item.id}-{slug}")
+
+    worktree_root.mkdir(parents=True, exist_ok=True)
+    if not _branch_exists(repo_path, branch_name):
+        _run_git(repo_path, "branch", branch_name, project.base_branch or "HEAD")
+
+    if worktree_path.exists() and not _worktree_exists(worktree_path):
+        raise WorkflowError(f"Worktree path already exists but is not a git worktree: {worktree_path}")
+    if not worktree_path.exists():
+        _run_git(repo_path, "worktree", "add", str(worktree_path), branch_name)
+
+    work_item.branch_name = branch_name
+    work_item.worktree_path = str(worktree_path)
+    db.commit()
+    create_event(
+        db,
+        work_item.id,
+        "worktree_created",
+        f"Worktree ready at {worktree_path}",
+        severity=EventSeverity.SUCCESS,
+        payload_json={"branch_name": branch_name, "worktree_path": str(worktree_path)},
+    )
+
+
+def _comments_for_prompt(db: Session, work_item_id: int) -> str:
+    comments = db.scalars(
+        select(TicketComment)
+        .where(TicketComment.work_item_id == work_item_id)
+        .order_by(TicketComment.created_at)
+    ).all()
+    if not comments:
+        return "No ticket comments."
+    return "\n".join(f"- {comment.author_type.value}: {comment.body}" for comment in comments)
+
+
+def _open_findings_for_prompt(db: Session, work_item_id: int) -> str:
+    findings = db.scalars(
+        select(ReviewFinding)
+        .where(ReviewFinding.work_item_id == work_item_id, ReviewFinding.status == FindingStatus.OPEN)
+        .order_by(ReviewFinding.created_at)
+    ).all()
+    if not findings:
+        return "No prior open Codex findings."
+    return "\n".join(
+        f"- [{finding.severity.value}] {'BLOCKING' if finding.blocking else 'advisory'} "
+        f"{finding.title}: {finding.description}"
+        for finding in findings
+    )
+
+
+def _load_ecc_plan_command_text() -> str | None:
+    explicit_path = os.getenv("CLAUDE_PLAN_COMMAND_FILE")
+    candidate_paths = [
+        Path(explicit_path).expanduser() if explicit_path else None,
+        Path.home() / ".claude" / "commands" / "plan.md",
+        Path.home()
+        / ".claude"
+        / "plugins"
+        / "marketplaces"
+        / "everything-claude-code"
+        / "commands"
+        / "plan.md",
+    ]
+    for path in candidate_paths:
+        if path and path.exists():
+            return path.read_text(encoding="utf-8")
+    return None
+
+
+def _wrap_ecc_plan_prompt(base_prompt: str, *, fallback: bool = False) -> str:
+    override = """
+Board integration override:
+- Do not wait for human confirmation inside Claude.
+- Do not write code.
+- Return final output as JSON matching the schema in the ticket prompt.
+- If user input is required, put questions in `questions_for_user`.
+""".strip()
+    if not _env_enabled("USE_ECC_PLAN_COMMAND", True):
+        return f"{base_prompt}\n\n{override}"
+    if fallback:
+        command_text = _load_ecc_plan_command_text()
+        if command_text:
+            return f"""
+Use the following Everything Claude Code plan command instructions as planning guidance.
+
+--- ECC plan command ---
+{command_text}
+--- End ECC plan command ---
+
+{base_prompt}
+
+{override}
+""".strip()
+    slash_command = os.getenv("CLAUDE_PLAN_SLASH_COMMAND", "/everything-claude-code:plan")
+    return f"{slash_command}\n\n{base_prompt}\n\n{override}"
+
+
+def _build_claude_plan_prompt(db: Session, work_item: WorkItem, *, fallback: bool = False) -> str:
+    project = work_item.project
+    base_prompt = f"""
+You are Claude Code planning a ticket from a local agentic project board.
+
+Hard rules:
+- Plan only. Do not edit files, run destructive commands, commit, push, or merge.
+- Inspect the repository only if needed to produce a useful implementation plan.
+- Ask concise user questions if required information is missing before safe implementation.
+
+Project: {project.name}
+Repository worktree: {work_item.worktree_path}
+Base branch: {project.base_branch}
+Configured test command: {project.test_command or "No test command configured"}
+
+Ticket #{work_item.id}: {work_item.title}
+Description:
+{work_item.description or "No description provided."}
+
+Approved Execution Brief:
+{work_item.execution_brief}
+
+Ticket Comments:
+{_comments_for_prompt(db, work_item.id)}
+
+Prior Codex Findings:
+{_open_findings_for_prompt(db, work_item.id)}
+
+Return ONLY JSON if possible:
+{{
+  "summary": "short plan summary",
+  "steps": ["implementation step"],
+  "files_likely_touched": ["path or area"],
+  "questions_for_user": ["question"],
+  "assumptions": ["assumption"],
+  "risks": ["risk"],
+  "test_plan": ["test or command"]
+}}
+""".strip()
+    return _wrap_ecc_plan_prompt(base_prompt, fallback=fallback)
+
+
+def _build_codex_plan_review_prompt(work_item: WorkItem, plan: dict[str, Any]) -> str:
+    return f"""
+You are Codex CLI reviewing Claude's implementation plan before code is written.
+
+Return ONLY JSON with this shape:
+{{
+  "verdict": "ok | needs_user | revise | unsafe",
+  "summary": "short plan review summary",
+  "questions_for_user": ["question"],
+  "risks": ["risk"],
+  "recommendations": ["recommendation"]
+}}
+
+Ticket #{work_item.id}: {work_item.title}
+Description:
+{work_item.description or "No description provided."}
+
+Approved Execution Brief:
+{work_item.execution_brief}
+
+Claude Plan:
+{json.dumps(plan, indent=2)}
+""".strip()
+
+
+def _as_string_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(item).strip() for item in value if str(item).strip()]
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return []
+
+
+def _normal_plan(raw: dict[str, Any] | None) -> dict[str, Any]:
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        "summary": str(raw.get("summary") or "Claude produced an implementation plan."),
+        "steps": _as_string_list(raw.get("steps")),
+        "files_likely_touched": _as_string_list(raw.get("files_likely_touched")),
+        "questions_for_user": _as_string_list(raw.get("questions_for_user")),
+        "assumptions": _as_string_list(raw.get("assumptions")),
+        "risks": _as_string_list(raw.get("risks")),
+        "test_plan": _as_string_list(raw.get("test_plan")),
+    }
+
+
+def _normal_plan_review(raw: dict[str, Any] | None) -> dict[str, Any]:
+    raw = raw if isinstance(raw, dict) else {}
+    verdict = raw.get("verdict") if raw.get("verdict") in {"ok", "needs_user", "revise", "unsafe"} else "needs_user"
+    return {
+        "verdict": verdict,
+        "summary": str(raw.get("summary") or "Codex reviewed the plan."),
+        "questions_for_user": _as_string_list(raw.get("questions_for_user")),
+        "risks": _as_string_list(raw.get("risks")),
+        "recommendations": _as_string_list(raw.get("recommendations")),
+    }
+
+
+def _build_claude_prompt(
+    db: Session,
+    work_item: WorkItem,
+    plan: dict[str, Any] | None = None,
+    plan_review: dict[str, Any] | None = None,
+) -> str:
+    project = work_item.project
+    return f"""
+You are Claude Code implementing a ticket from a local agentic project board.
+
+Hard rules:
+- Work only inside the current git worktree.
+- Do not commit, push, merge, or modify the operator's main checkout.
+- Keep the change minimal and aligned to the approved execution brief.
+- At the end, print a concise implementation summary. JSON is preferred if practical.
+
+Project: {project.name}
+Repository worktree: {work_item.worktree_path}
+Base branch: {project.base_branch}
+Configured test command: {project.test_command or "No test command configured"}
+
+Ticket #{work_item.id}: {work_item.title}
+Description:
+{work_item.description or "No description provided."}
+
+Approved Execution Brief:
+{work_item.execution_brief}
+
+Ticket Comments:
+{_comments_for_prompt(db, work_item.id)}
+
+Prior Codex Findings:
+{_open_findings_for_prompt(db, work_item.id)}
+
+Reviewed Implementation Plan:
+{json.dumps(plan or {}, indent=2)}
+
+Codex Plan Review:
+{json.dumps(plan_review or {}, indent=2)}
+
+Return shape if possible:
+{{
+  "summary": "what changed",
+  "files_changed": ["path"],
+  "commands_run": ["command"],
+  "tests_run": ["command or none"],
+  "unresolved_issues": ["issue"],
+  "decisions": [
+    {{"type": "implementation_choice", "summary": "choice", "rationale": "why", "blocking": false}}
+  ]
+}}
+""".strip()
+
+
+def _create_run(
+    db: Session,
+    work_item_id: int,
+    agent_type: AgentType,
+    input_json: dict[str, Any] | None = None,
+) -> AgentRun:
+    run = AgentRun(
+        work_item_id=work_item_id,
+        agent_type=agent_type,
+        status=AgentRunStatus.RUNNING,
+        input_json=input_json,
+        started_at=utcnow(),
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return run
+
+
+def _complete_run(db: Session, run: AgentRun, output_json: dict[str, Any] | None = None) -> None:
+    run.status = AgentRunStatus.COMPLETED
+    run.output_json = output_json
+    run.completed_at = utcnow()
+    db.commit()
+
+
+def _fail_run(db: Session, run: AgentRun, error_text: str, output_json: dict[str, Any] | None = None) -> None:
+    run.status = AgentRunStatus.FAILED
+    run.error_text = error_text
+    run.output_json = output_json
+    run.completed_at = utcnow()
+    db.commit()
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    cleaned = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        cleaned = fenced.group(1)
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(cleaned):
+        if char != "{":
+            continue
+        try:
+            parsed, _ = decoder.raw_decode(cleaned[index:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _normal_decision_type(value: str | None) -> DecisionType:
+    try:
+        return DecisionType(value or DecisionType.ASSUMPTION.value)
+    except ValueError:
+        return DecisionType.ASSUMPTION
+
+
+def run_claude_plan(db: Session, work_item: WorkItem) -> dict[str, Any]:
+    prompt = _build_claude_plan_prompt(db, work_item)
+    run = _create_run(db, work_item.id, AgentType.CLAUDE, {"prompt": prompt, "phase": "plan"})
+    create_graph_event(
+        db,
+        work_item.id,
+        "claude_plan",
+        GRAPH_NODES["claude_plan"],
+        "running",
+        "Claude is planning the implementation",
+        agent_run_id=run.id,
+        current_agent_status="Development · planning",
+    )
+
+    if _fake_agents_enabled():
+        questions = _as_string_list(os.getenv("AGENTIC_FAKE_PLAN_QUESTIONS"))
+        plan = _normal_plan(
+            {
+                "summary": "Fake Claude plan prepared.",
+                "steps": ["Implement the approved brief", "Run configured checks"],
+                "files_likely_touched": [],
+                "questions_for_user": questions,
+                "assumptions": [],
+                "risks": [],
+                "test_plan": [work_item.project.test_command or "No test command configured"],
+            }
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "claude_plan",
+            GRAPH_NODES["claude_plan"],
+            "output",
+            plan["summary"],
+            agent_run_id=run.id,
+            payload_json={"chunk": json.dumps(plan, indent=2), "streams": ["stdout"]},
+        )
+        _complete_run(db, run, {"parsed": plan, "normalized": plan})
+        create_graph_event(
+            db,
+            work_item.id,
+            "claude_plan",
+            GRAPH_NODES["claude_plan"],
+            "success",
+            "Claude plan completed",
+            severity=EventSeverity.SUCCESS,
+            agent_run_id=run.id,
+        )
+        return plan
+
+    attempts: list[dict[str, Any]] = []
+    output_json: dict[str, Any] | None = None
+    for attempt_name, attempt_prompt in [("slash", prompt), ("fallback", _build_claude_plan_prompt(db, work_item, fallback=True))]:
+        if attempt_name == "fallback" and (
+            not _env_enabled("USE_ECC_PLAN_COMMAND", True)
+            or attempts[-1].get("parsed")
+            or attempts[-1].get("returncode") != 0
+        ):
+            break
+        if attempt_name == "fallback":
+            create_graph_event(
+                db,
+                work_item.id,
+                "claude_plan",
+                GRAPH_NODES["claude_plan"],
+                "output",
+                "ECC slash plan did not return JSON; retrying with embedded plan command instructions.",
+                agent_run_id=run.id,
+                payload_json={
+                    "chunk": "ECC slash plan did not return JSON; retrying with embedded command instructions.\n",
+                    "streams": ["system"],
+                },
+            )
+        command = _claude_plan_command(attempt_prompt)
+        try:
+            result = _run_streamed_process(
+                db,
+                work_item,
+                node_id="claude_plan",
+                command=command,
+                cwd=work_item.worktree_path or ".",
+                agent_run_id=run.id,
+                timeout=_agent_timeout(),
+            )
+        except WorkflowError as exc:
+            _fail_run(db, run, str(exc), {"attempts": attempts})
+            raise
+        parsed = _extract_json_object(result.stdout or "")
+        attempt = {
+            "attempt": attempt_name,
+            "command": command[:-1],
+            "stdout": _truncate(result.stdout),
+            "stderr": _truncate(result.stderr),
+            "returncode": result.returncode,
+            "parsed": parsed,
+        }
+        attempts.append(attempt)
+        output_json = {**attempt, "attempts": attempts}
+        if result.returncode != 0 or parsed:
+            break
+    if output_json is None:
+        raise WorkflowError("Claude planning did not run")
+    if result.returncode != 0:
+        _fail_run(db, run, "Claude planning failed", output_json)
+        raise WorkflowError((result.stderr or result.stdout or "Claude planning failed").strip())
+    plan = _normal_plan(output_json.get("parsed"))
+    output_json["normalized"] = plan
+    _complete_run(db, run, output_json)
+    return plan
+
+
+def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]) -> dict[str, Any]:
+    prompt = _build_codex_plan_review_prompt(work_item, plan)
+    run = _create_run(db, work_item.id, AgentType.CODEX, {"prompt": prompt, "phase": "plan_review"})
+    create_graph_event(
+        db,
+        work_item.id,
+        "codex_plan_review",
+        GRAPH_NODES["codex_plan_review"],
+        "running",
+        "Codex is reviewing Claude's plan",
+        agent_run_id=run.id,
+        current_agent_status="Development · reviewing plan",
+    )
+
+    if _fake_agents_enabled():
+        review = _normal_plan_review(
+            {
+                "verdict": os.getenv("AGENTIC_FAKE_PLAN_VERDICT", "ok"),
+                "summary": "Fake Codex plan review completed.",
+                "questions_for_user": _as_string_list(os.getenv("AGENTIC_FAKE_PLAN_REVIEW_QUESTIONS")),
+                "risks": [],
+                "recommendations": [],
+            }
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "codex_plan_review",
+            GRAPH_NODES["codex_plan_review"],
+            "output",
+            review["summary"],
+            agent_run_id=run.id,
+            payload_json={"chunk": json.dumps(review, indent=2), "streams": ["stdout"]},
+        )
+        _complete_run(db, run, {"parsed": review, "normalized": review})
+        create_graph_event(
+            db,
+            work_item.id,
+            "codex_plan_review",
+            GRAPH_NODES["codex_plan_review"],
+            "success",
+            "Codex plan review completed",
+            severity=EventSeverity.SUCCESS,
+            agent_run_id=run.id,
+        )
+        return review
+
+    command = _codex_plan_review_command(prompt)
+    try:
+        result = _run_streamed_process(
+            db,
+            work_item,
+            node_id="codex_plan_review",
+            command=command,
+            cwd=work_item.worktree_path or ".",
+            agent_run_id=run.id,
+            timeout=_agent_timeout(),
+        )
+    except WorkflowError as exc:
+        _fail_run(db, run, str(exc))
+        raise
+    output_json = {
+        "command": command[:-1],
+        "stdout": _truncate(result.stdout),
+        "stderr": _truncate(result.stderr),
+        "parsed": _extract_json_object(result.stdout or ""),
+    }
+    if result.returncode != 0:
+        _fail_run(db, run, "Codex plan review failed", output_json)
+        raise WorkflowError((result.stderr or result.stdout or "Codex plan review failed").strip())
+    review = _normal_plan_review(output_json.get("parsed"))
+    output_json["normalized"] = review
+    _complete_run(db, run, output_json)
+    return review
+
+
+def route_after_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any], review: dict[str, Any]) -> bool:
+    questions = [*plan.get("questions_for_user", []), *review.get("questions_for_user", [])]
+    if not questions and review.get("verdict") not in {"needs_user", "unsafe"}:
+        create_graph_event(
+            db,
+            work_item.id,
+            "questions",
+            GRAPH_NODES["questions"],
+            "skipped",
+            "No user questions; continuing to development",
+            severity=EventSeverity.SUCCESS,
+        )
+        return True
+
+    if not questions:
+        questions = [review.get("summary") or "Codex marked the plan as unsafe or needing user input."]
+    body = "Agents need your input before development continues:\n\n" + "\n".join(
+        f"- {question}" for question in questions
+    )
+    create_comment(db, work_item.id, body, author_type=CommentAuthorType.SYSTEM)
+    for question in questions:
+        create_decision(
+            db,
+            work_item.id,
+            question,
+            decision_type=DecisionType.UNRESOLVED_QUESTION,
+            source=DecisionSource.SYSTEM,
+            blocking=True,
+            rationale="Raised during plan review before code changes.",
+        )
+    work_item.status = WorkItemStatus.BLOCKED
+    work_item.current_agent_status = "Development · waiting for your answer"
+    db.commit()
+    create_graph_event(
+        db,
+        work_item.id,
+        "questions",
+        GRAPH_NODES["questions"],
+        "running",
+        "Agents are waiting for your answer in Discussion",
+        severity=EventSeverity.WARNING,
+        payload_json={"questions": questions},
+        current_agent_status="Development · waiting for your answer",
+    )
+    create_event(
+        db,
+        work_item.id,
+        "failed",
+        "Workflow paused for user questions",
+        severity=EventSeverity.WARNING,
+        current_agent_status="Development · waiting for your answer",
+    )
+    return False
+
+
+def run_claude(
+    db: Session,
+    work_item: WorkItem,
+    plan: dict[str, Any] | None = None,
+    plan_review: dict[str, Any] | None = None,
+) -> AgentRun:
+    prompt = _build_claude_prompt(db, work_item, plan, plan_review)
+    run = _create_run(db, work_item.id, AgentType.CLAUDE, {"prompt": prompt})
+    create_event(
+        db,
+        work_item.id,
+        "claude_started",
+        "Claude started implementation",
+        agent_run_id=run.id,
+        current_agent_status="Claude running",
+    )
+
+    if _fake_agents_enabled():
+        output = {"summary": "Fake Claude mode completed without modifying files.", "decisions": []}
+        create_graph_event(
+            db,
+            work_item.id,
+            "claude_development",
+            GRAPH_NODES["claude_development"],
+            "running",
+            "Claude fake implementation started",
+            agent_run_id=run.id,
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "claude_development",
+            GRAPH_NODES["claude_development"],
+            "output",
+            output["summary"],
+            agent_run_id=run.id,
+            payload_json={"chunk": output["summary"], "streams": ["stdout"]},
+        )
+        _complete_run(db, run, output)
+        create_graph_event(
+            db,
+            work_item.id,
+            "claude_development",
+            GRAPH_NODES["claude_development"],
+            "success",
+            "Claude fake implementation completed",
+            severity=EventSeverity.SUCCESS,
+            agent_run_id=run.id,
+        )
+        create_event(
+            db,
+            work_item.id,
+            "claude_completed",
+            "Claude completed implementation (fake mode)",
+            severity=EventSeverity.SUCCESS,
+            agent_run_id=run.id,
+            current_agent_status="Claude completed",
+        )
+        return run
+
+    command = _claude_build_command(prompt)
+    try:
+        result = _run_streamed_process(
+            db,
+            work_item,
+            node_id="claude_development",
+            command=command,
+            cwd=work_item.worktree_path or ".",
+            agent_run_id=run.id,
+            timeout=_agent_timeout(),
+        )
+    except WorkflowError as exc:
+        _fail_run(db, run, str(exc))
+        create_event(
+            db,
+            work_item.id,
+            "failed",
+            "Claude implementation failed",
+            severity=EventSeverity.ERROR,
+            agent_run_id=run.id,
+            current_agent_status="Claude failed",
+        )
+        raise
+    output_json = {
+        "command": command[:-1],
+        "stdout": _truncate(result.stdout),
+        "stderr": _truncate(result.stderr),
+        "parsed": _extract_json_object(result.stdout or ""),
+    }
+    if result.returncode != 0:
+        _fail_run(db, run, "Claude command failed", output_json)
+        create_event(
+            db,
+            work_item.id,
+            "failed",
+            "Claude implementation failed",
+            severity=EventSeverity.ERROR,
+            agent_run_id=run.id,
+            current_agent_status="Claude failed",
+        )
+        raise WorkflowError((result.stderr or result.stdout or "Claude command failed").strip())
+
+    _complete_run(db, run, output_json)
+    parsed = output_json.get("parsed") or {}
+    for decision in parsed.get("decisions", []) if isinstance(parsed, dict) else []:
+        if not isinstance(decision, dict) or not decision.get("summary"):
+            continue
+        create_decision(
+            db,
+            work_item.id,
+            str(decision["summary"]),
+            decision_type=_normal_decision_type(decision.get("type")),
+            source=DecisionSource.CLAUDE,
+            blocking=bool(decision.get("blocking", False)),
+            rationale=decision.get("rationale"),
+            agent_run_id=run.id,
+        )
+    create_event(
+        db,
+        work_item.id,
+        "claude_completed",
+        "Claude completed implementation",
+        severity=EventSeverity.SUCCESS,
+        agent_run_id=run.id,
+        current_agent_status="Claude completed",
+    )
+    return run
+
+
+def _parse_git_status_line(line: str) -> tuple[FileChangeType, str] | None:
+    if len(line) < 4:
+        return None
+    status = line[:2]
+    path = line[3:].strip()
+    if " -> " in path:
+        path = path.split(" -> ", 1)[1]
+    if status == "??" or "A" in status:
+        return FileChangeType.ADDED, path
+    if "R" in status:
+        return FileChangeType.RENAMED, path
+    if "D" in status:
+        return FileChangeType.DELETED, path
+    return FileChangeType.MODIFIED, path
+
+
+def collect_file_changes(db: Session, work_item: WorkItem, agent_run_id: int | None) -> None:
+    if not work_item.worktree_path:
+        return
+    create_graph_event(
+        db,
+        work_item.id,
+        "collect_file_changes",
+        GRAPH_NODES["collect_file_changes"],
+        "running",
+        "Collecting changed files from git status",
+        agent_run_id=agent_run_id,
+    )
+    result = _run_subprocess(["git", "status", "--porcelain=v1"], work_item.worktree_path, timeout=120)
+    if result.returncode != 0:
+        create_graph_event(
+            db,
+            work_item.id,
+            "collect_file_changes",
+            GRAPH_NODES["collect_file_changes"],
+            "error",
+            "Failed to collect git status",
+            severity=EventSeverity.ERROR,
+            agent_run_id=agent_run_id,
+        )
+        raise WorkflowError((result.stderr or result.stdout or "Failed to collect git status").strip())
+
+    db.execute(delete(FileChange).where(FileChange.work_item_id == work_item.id))
+    count = 0
+    for line in result.stdout.splitlines():
+        parsed = _parse_git_status_line(line)
+        if parsed is None:
+            continue
+        change_type, path = parsed
+        db.add(
+            FileChange(
+                work_item_id=work_item.id,
+                agent_run_id=agent_run_id,
+                file_path=path,
+                change_type=change_type,
+                diff_summary=line,
+            )
+        )
+        count += 1
+    db.commit()
+    create_graph_event(
+        db,
+        work_item.id,
+        "collect_file_changes",
+        GRAPH_NODES["collect_file_changes"],
+        "success",
+        f"Collected {count} changed file{'s' if count != 1 else ''}",
+        severity=EventSeverity.SUCCESS,
+        agent_run_id=agent_run_id,
+        payload_json={"count": count},
+    )
+    create_event(
+        db,
+        work_item.id,
+        "file_changes_collected",
+        f"Collected {count} changed file{'s' if count != 1 else ''}",
+        severity=EventSeverity.SUCCESS if count else EventSeverity.INFO,
+        agent_run_id=agent_run_id,
+        payload_json={"count": count},
+    )
+
+
+def run_tests(db: Session, work_item: WorkItem) -> TestRun:
+    command = work_item.project.test_command
+    run = _create_run(
+        db,
+        work_item.id,
+        AgentType.TEST_RUNNER,
+        {"command": command or "No test command configured"},
+    )
+    create_graph_event(
+        db,
+        work_item.id,
+        "run_tests",
+        GRAPH_NODES["run_tests"],
+        "running",
+        "Preparing test run",
+        agent_run_id=run.id,
+    )
+    if not command or not command.strip():
+        test_run = TestRun(
+            work_item_id=work_item.id,
+            agent_run_id=run.id,
+            command="No test command configured",
+            status=TestRunStatus.SKIPPED,
+            started_at=utcnow(),
+            completed_at=utcnow(),
+        )
+        db.add(test_run)
+        _complete_run(db, run, {"status": "skipped"})
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "run_tests",
+            GRAPH_NODES["run_tests"],
+            "skipped",
+            "Tests skipped; no command configured",
+            severity=EventSeverity.WARNING,
+            agent_run_id=run.id,
+        )
+        create_event(
+            db,
+            work_item.id,
+            "tests_skipped",
+            "Tests skipped; no command configured",
+            severity=EventSeverity.WARNING,
+            agent_run_id=run.id,
+            current_agent_status="Tests skipped",
+        )
+        return test_run
+
+    create_event(
+        db,
+        work_item.id,
+        "tests_started",
+        f"Tests running: {command}",
+        agent_run_id=run.id,
+        current_agent_status="Tests running",
+    )
+    started_at = utcnow()
+    try:
+        result = _run_streamed_process(
+            db,
+            work_item,
+            node_id="run_tests",
+            command=command,
+            cwd=work_item.worktree_path or ".",
+            agent_run_id=run.id,
+            timeout=int(os.getenv("TEST_TIMEOUT_SECONDS", "900")),
+            shell=True,
+        )
+    except WorkflowError as exc:
+        _fail_run(db, run, str(exc))
+        create_event(
+            db,
+            work_item.id,
+            "tests_failed",
+            f"Tests failed: {exc}",
+            severity=EventSeverity.ERROR,
+            agent_run_id=run.id,
+            current_agent_status="Tests failed",
+        )
+        raise
+    passed = result.returncode == 0
+    test_run = TestRun(
+        work_item_id=work_item.id,
+        agent_run_id=run.id,
+        command=command,
+        status=TestRunStatus.PASSED if passed else TestRunStatus.FAILED,
+        stdout=_truncate(result.stdout),
+        stderr=_truncate(result.stderr),
+        exit_code=result.returncode,
+        started_at=started_at,
+        completed_at=utcnow(),
+    )
+    db.add(test_run)
+    if passed:
+        _complete_run(db, run, {"exit_code": result.returncode, "status": "passed"})
+    else:
+        _fail_run(db, run, "Configured test command failed", {"exit_code": result.returncode})
+    db.commit()
+    create_event(
+        db,
+        work_item.id,
+        "tests_passed" if passed else "tests_failed",
+        "Tests passed" if passed else "Tests failed",
+        severity=EventSeverity.SUCCESS if passed else EventSeverity.ERROR,
+        agent_run_id=run.id,
+        payload_json={"exit_code": result.returncode},
+        current_agent_status="Tests passed" if passed else "Tests failed",
+    )
+    return test_run
+
+
+def _git_diff_for_review(worktree_path: str) -> str:
+    status = _run_subprocess(["git", "status", "--short"], worktree_path, timeout=120)
+    diff = _run_subprocess(["git", "diff", "--no-ext-diff", "HEAD"], worktree_path, timeout=120)
+    return f"Git status:\n{status.stdout}\n\nGit diff:\n{diff.stdout}"
+
+
+def _latest_test_payload(db: Session, work_item_id: int) -> dict[str, Any] | None:
+    test_run = db.scalar(
+        select(TestRun).where(TestRun.work_item_id == work_item_id).order_by(desc(TestRun.id)).limit(1)
+    )
+    if test_run is None:
+        return None
+    return {
+        "command": test_run.command,
+        "status": test_run.status.value,
+        "exit_code": test_run.exit_code,
+        "stdout": test_run.stdout,
+        "stderr": test_run.stderr,
+    }
+
+
+def _implementation_summary(db: Session, work_item_id: int) -> str:
+    claude_run = db.scalar(
+        select(AgentRun)
+        .where(AgentRun.work_item_id == work_item_id, AgentRun.agent_type == AgentType.CLAUDE)
+        .order_by(desc(AgentRun.id))
+        .limit(1)
+    )
+    if claude_run is None or not claude_run.output_json:
+        return "No Claude output summary recorded."
+    parsed = claude_run.output_json.get("parsed") if isinstance(claude_run.output_json, dict) else None
+    if isinstance(parsed, dict) and parsed.get("summary"):
+        return str(parsed["summary"])
+    stdout = claude_run.output_json.get("stdout") if isinstance(claude_run.output_json, dict) else None
+    return _truncate(stdout or "No Claude output summary recorded.", 4000) or "No Claude output summary recorded."
+
+
+def _build_codex_prompt(db: Session, work_item: WorkItem, diff: str) -> str:
+    return f"""
+You are Codex CLI reviewing a Claude implementation for a local agentic project board.
+
+Return ONLY valid JSON with this shape:
+{{
+  "verdict": "pass | fail | needs_human",
+  "summary": "short review summary",
+  "findings": [
+    {{
+      "title": "string",
+      "description": "string",
+      "severity": "low | medium | high | critical",
+      "blocking": true,
+      "file_path": null,
+      "line_number": null,
+      "suggested_fix": null
+    }}
+  ],
+  "decisions": [
+    {{
+      "type": "review_finding | assumption | unresolved_question",
+      "summary": "string",
+      "rationale": null,
+      "blocking": false
+    }}
+  ]
+}}
+
+Review for correctness against the approved brief, likely bugs, missed acceptance criteria,
+and test adequacy. Mark a finding blocking only when it should prevent human review.
+
+Ticket #{work_item.id}: {work_item.title}
+Description:
+{work_item.description or "No description provided."}
+
+Approved Execution Brief:
+{work_item.execution_brief}
+
+Claude Implementation Summary:
+{_implementation_summary(db, work_item.id)}
+
+Latest Test Output:
+{json.dumps(_latest_test_payload(db, work_item.id), indent=2)}
+
+Diff:
+{diff}
+""".strip()
+
+
+def _normal_review(raw: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {
+            "verdict": "needs_human",
+            "summary": "Codex did not return parseable JSON.",
+            "findings": [],
+            "decisions": [
+                {
+                    "type": DecisionType.UNRESOLVED_QUESTION.value,
+                    "summary": "Codex review output could not be parsed as structured JSON.",
+                    "rationale": None,
+                    "blocking": True,
+                }
+            ],
+        }
+    verdict = raw.get("verdict") if raw.get("verdict") in {"pass", "fail", "needs_human"} else "needs_human"
+    findings = raw.get("findings") if isinstance(raw.get("findings"), list) else []
+    decisions = raw.get("decisions") if isinstance(raw.get("decisions"), list) else []
+    return {
+        "verdict": verdict,
+        "summary": str(raw.get("summary") or "Codex review completed."),
+        "findings": [finding for finding in findings if isinstance(finding, dict)],
+        "decisions": [decision for decision in decisions if isinstance(decision, dict)],
+    }
+
+
+def _normal_finding_severity(value: str | None) -> FindingSeverity:
+    try:
+        return FindingSeverity(value or FindingSeverity.MEDIUM.value)
+    except ValueError:
+        return FindingSeverity.MEDIUM
+
+
+def run_codex_review(db: Session, work_item: WorkItem) -> dict[str, Any]:
+    diff = _git_diff_for_review(work_item.worktree_path or ".")
+    prompt = _build_codex_prompt(db, work_item, diff)
+    run = _create_run(db, work_item.id, AgentType.CODEX, {"prompt": prompt})
+    create_event(
+        db,
+        work_item.id,
+        "codex_started",
+        "Codex started review",
+        agent_run_id=run.id,
+        current_agent_status="Codex reviewing",
+    )
+
+    if _fake_agents_enabled():
+        raw_review = {"verdict": "pass", "summary": "Fake Codex mode passed the ticket.", "findings": [], "decisions": []}
+        create_graph_event(
+            db,
+            work_item.id,
+            "agent_review",
+            GRAPH_NODES["agent_review"],
+            "running",
+            "Codex fake review started",
+            agent_run_id=run.id,
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "agent_review",
+            GRAPH_NODES["agent_review"],
+            "output",
+            raw_review["summary"],
+            agent_run_id=run.id,
+            payload_json={"chunk": json.dumps(raw_review), "streams": ["stdout"]},
+        )
+        output_json = {"parsed": raw_review, "stdout": json.dumps(raw_review)}
+    else:
+        command = _codex_review_command(prompt)
+        try:
+            result = _run_streamed_process(
+                db,
+                work_item,
+                node_id="agent_review",
+                command=command,
+                cwd=work_item.worktree_path or ".",
+                agent_run_id=run.id,
+                timeout=_agent_timeout(),
+            )
+        except WorkflowError as exc:
+            _fail_run(db, run, str(exc))
+            create_event(
+                db,
+                work_item.id,
+                "failed",
+                "Codex review failed",
+                severity=EventSeverity.ERROR,
+                agent_run_id=run.id,
+                current_agent_status="Codex failed",
+            )
+            raise
+        output_json = {
+            "command": command[:-1],
+            "stdout": _truncate(result.stdout),
+            "stderr": _truncate(result.stderr),
+            "parsed": _extract_json_object(result.stdout or ""),
+        }
+        if result.returncode != 0:
+            _fail_run(db, run, "Codex command failed", output_json)
+            create_event(
+                db,
+                work_item.id,
+                "failed",
+                "Codex review failed",
+                severity=EventSeverity.ERROR,
+                agent_run_id=run.id,
+                current_agent_status="Codex failed",
+            )
+            raise WorkflowError((result.stderr or result.stdout or "Codex command failed").strip())
+        raw_review = output_json.get("parsed")
+
+    review = _normal_review(raw_review)
+    output_json["normalized"] = review
+    _complete_run(db, run, output_json)
+    if _fake_agents_enabled():
+        create_graph_event(
+            db,
+            work_item.id,
+            "agent_review",
+            GRAPH_NODES["agent_review"],
+            "success",
+            "Codex fake review completed",
+            severity=EventSeverity.SUCCESS,
+            agent_run_id=run.id,
+        )
+
+    for finding in review["findings"]:
+        db.add(
+            ReviewFinding(
+                work_item_id=work_item.id,
+                agent_run_id=run.id,
+                title=str(finding.get("title") or "Review finding"),
+                description=str(finding.get("description") or "No description provided."),
+                severity=_normal_finding_severity(finding.get("severity")),
+                blocking=bool(finding.get("blocking", False)),
+                file_path=finding.get("file_path"),
+                line_number=finding.get("line_number"),
+                suggested_fix=finding.get("suggested_fix"),
+            )
+        )
+    db.commit()
+
+    for decision in review["decisions"]:
+        if not decision.get("summary"):
+            continue
+        create_decision(
+            db,
+            work_item.id,
+            str(decision["summary"]),
+            decision_type=_normal_decision_type(decision.get("type")),
+            source=DecisionSource.CODEX,
+            blocking=bool(decision.get("blocking", False)),
+            rationale=decision.get("rationale"),
+            agent_run_id=run.id,
+        )
+
+    create_event(
+        db,
+        work_item.id,
+        "codex_completed",
+        review["summary"],
+        severity=EventSeverity.SUCCESS if review["verdict"] == "pass" else EventSeverity.WARNING,
+        agent_run_id=run.id,
+        current_agent_status="Codex completed",
+        payload_json={"verdict": review["verdict"], "finding_count": len(review["findings"])},
+    )
+    return review
+
+
+def route_after_review(db: Session, work_item: WorkItem, review: dict[str, Any]) -> bool:
+    create_graph_event(
+        db,
+        work_item.id,
+        "route_review",
+        GRAPH_NODES["route_review"],
+        "running",
+        "Routing ticket after Codex review",
+        payload_json={"verdict": review.get("verdict")},
+    )
+    blocking_findings = [finding for finding in review["findings"] if bool(finding.get("blocking", False))]
+    db.refresh(work_item)
+
+    if review["verdict"] == "pass" and not blocking_findings:
+        db.execute(
+            update(ReviewFinding)
+            .where(
+                ReviewFinding.work_item_id == work_item.id,
+                ReviewFinding.status == FindingStatus.OPEN,
+                ReviewFinding.blocking.is_(True),
+            )
+            .values(status=FindingStatus.RESOLVED)
+        )
+        work_item.status = WorkItemStatus.HUMAN_REVIEW
+        work_item.current_agent_status = "Human review · Codex passed"
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "route_review",
+            GRAPH_NODES["route_review"],
+            "success",
+            "Review passed; ticket moved to Human Review",
+            severity=EventSeverity.SUCCESS,
+            payload_json={"next_status": WorkItemStatus.HUMAN_REVIEW.value},
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "human_review",
+            GRAPH_NODES["human_review"],
+            "running",
+            "Waiting for human approval",
+            payload_json={"next_action": "approve_or_reject"},
+            current_agent_status="Human review · waiting for approval",
+        )
+        create_event(
+            db,
+            work_item.id,
+            "moved_to_human_review",
+            "Moved to Human Review; Codex found no blocking issues",
+            severity=EventSeverity.SUCCESS,
+            current_agent_status="Human review · Codex passed",
+        )
+        return False
+
+    if review["verdict"] == "needs_human":
+        create_decision(
+            db,
+            work_item.id,
+            review["summary"],
+            decision_type=DecisionType.UNRESOLVED_QUESTION,
+            source=DecisionSource.CODEX,
+            blocking=True,
+        )
+        work_item.status = WorkItemStatus.BLOCKED
+        work_item.current_agent_status = "Blocked · needs human input"
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "route_review",
+            GRAPH_NODES["route_review"],
+            "error",
+            "Codex requested human input; ticket blocked",
+            severity=EventSeverity.ERROR,
+            payload_json={"next_status": WorkItemStatus.BLOCKED.value},
+        )
+        create_event(
+            db,
+            work_item.id,
+            "failed",
+            "Blocked; Codex requested human input",
+            severity=EventSeverity.ERROR,
+            current_agent_status="Blocked · needs human input",
+        )
+        return False
+
+    if blocking_findings and work_item.review_round < work_item.max_review_rounds:
+        work_item.review_round += 1
+        work_item.status = WorkItemStatus.IN_DEVELOPMENT
+        work_item.current_agent_status = f"Revision round {work_item.review_round} starting"
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "route_review",
+            GRAPH_NODES["route_review"],
+            "success",
+            f"Routing to revision round {work_item.review_round}",
+            severity=EventSeverity.WARNING,
+            payload_json={"next_status": WorkItemStatus.IN_DEVELOPMENT.value},
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "adjust",
+            GRAPH_NODES["adjust"],
+            "running",
+            f"Revision round {work_item.review_round} started",
+            severity=EventSeverity.WARNING,
+            payload_json={"review_round": work_item.review_round},
+        )
+        create_event(
+            db,
+            work_item.id,
+            "revision_started",
+            f"Blocking findings found; starting revision round {work_item.review_round}",
+            severity=EventSeverity.WARNING,
+            current_agent_status=f"Revision round {work_item.review_round} starting",
+        )
+        return True
+
+    if blocking_findings:
+        message = "Blocked; max review rounds reached with blocking findings"
+    else:
+        message = "Moved to Human Review with non-blocking review warnings"
+    work_item.status = WorkItemStatus.BLOCKED if blocking_findings else WorkItemStatus.HUMAN_REVIEW
+    work_item.current_agent_status = message
+    db.commit()
+    create_graph_event(
+        db,
+        work_item.id,
+        "route_review",
+        GRAPH_NODES["route_review"],
+        "error" if blocking_findings else "success",
+        message,
+        severity=EventSeverity.ERROR if blocking_findings else EventSeverity.WARNING,
+        payload_json={"next_status": work_item.status.value},
+    )
+    if not blocking_findings:
+        create_graph_event(
+            db,
+            work_item.id,
+            "human_review",
+            GRAPH_NODES["human_review"],
+            "running",
+            "Waiting for human approval with review warnings",
+            severity=EventSeverity.WARNING,
+            current_agent_status="Human review · warnings",
+        )
+    create_event(
+        db,
+        work_item.id,
+        "failed" if blocking_findings else "moved_to_human_review",
+        message,
+        severity=EventSeverity.ERROR if blocking_findings else EventSeverity.WARNING,
+        current_agent_status=message,
+    )
+    return False
+
+
+def _latest_review_has_blocking_findings(review: dict[str, Any] | None) -> bool:
+    if not isinstance(review, dict):
+        return False
+    return any(bool(finding.get("blocking", False)) for finding in review.get("findings", []))
+
+
+def _state_summary(state: WorkflowState) -> dict[str, Any]:
+    return {
+        "worktree_ready": bool(state.get("worktree_ready")),
+        "has_plan": bool(state.get("plan")),
+        "has_plan_review": bool(state.get("plan_review")),
+        "questions_pending": bool(state.get("questions_pending")),
+        "developed": bool(state.get("developed")),
+        "files_collected": bool(state.get("files_collected")),
+        "tests_done": bool(state.get("tests_done")),
+        "has_review": bool(state.get("review")),
+        "review_has_blocking_findings": _latest_review_has_blocking_findings(state.get("review")),
+    }
+
+
+def _normal_cto_action(value: str | None) -> str:
+    aliases = {
+        "implement": "develop",
+        "implementation": "develop",
+        "test": "run_tests",
+        "tests": "run_tests",
+        "review_implementation": "review",
+        "agent_review": "review",
+        "move_to_human_review": "human_review",
+        "needs_user": "ask_user",
+        "ask_questions": "ask_user",
+        "stop": "block",
+    }
+    normalized = aliases.get((value or "").strip(), (value or "").strip())
+    return normalized if normalized in CTO_ACTIONS else "block"
+
+
+def _normal_cto_decision(raw: dict[str, Any] | None, fallback_action: str) -> dict[str, Any]:
+    raw = raw if isinstance(raw, dict) else {}
+    action = _normal_cto_action(str(raw.get("next_action") or raw.get("action") or fallback_action))
+    return {
+        "next_action": action,
+        "rationale": str(raw.get("rationale") or raw.get("summary") or f"Next action: {action}"),
+        "instructions_for_worker": str(raw.get("instructions_for_worker") or raw.get("instructions") or ""),
+        "questions_for_user": _as_string_list(raw.get("questions_for_user")),
+        "risk_level": str(raw.get("risk_level") or "low"),
+        "requires_human_input": bool(raw.get("requires_human_input", action == "ask_user")),
+    }
+
+
+def _fake_cto_decision(work_item: WorkItem, state: WorkflowState) -> dict[str, Any]:
+    action = "block"
+    rationale = "Fake CTO selected the next workflow action."
+    if not state.get("worktree_ready") and not work_item.worktree_path:
+        action = "prepare_worktree"
+        rationale = "Prepare an isolated worktree before any agent work."
+    elif not state.get("plan"):
+        action = "plan"
+        rationale = "Ask Claude to plan before changing files."
+    elif not state.get("plan_review"):
+        action = "plan_review"
+        rationale = "Have Codex review the plan before implementation."
+    elif state.get("questions_pending"):
+        action = "ask_user"
+        rationale = "The plan or plan review contains user questions."
+    elif not state.get("developed"):
+        action = "develop"
+        rationale = "Plan is reviewed and no user questions are pending."
+    elif not state.get("files_collected"):
+        action = "collect_files"
+        rationale = "Collect changed files after development."
+    elif not state.get("tests_done"):
+        action = "run_tests"
+        rationale = "Run configured tests before agent review."
+    elif not state.get("review"):
+        action = "review"
+        rationale = "Have Codex review the implementation."
+    elif _latest_review_has_blocking_findings(state.get("review")):
+        if work_item.review_round < work_item.max_review_rounds:
+            action = "adjust"
+            rationale = "Blocking findings remain and adjustment rounds are available."
+        else:
+            action = "block"
+            rationale = "Blocking findings remain and max review rounds were reached."
+    else:
+        action = "human_review"
+        rationale = "Agent review passed without blocking findings."
+    return _normal_cto_decision({"next_action": action, "rationale": rationale}, action)
+
+
+def _build_cto_prompt(db: Session, work_item: WorkItem, state: WorkflowState) -> str:
+    return f"""
+You are the CTO/supervisor agent for a local agentic project board.
+
+Your job is to decide the next workflow action. You do not edit files directly.
+Return ONLY JSON with this shape:
+{{
+  "next_action": "prepare_worktree | plan | plan_review | ask_user | develop | collect_files | run_tests | review | adjust | human_review | block",
+  "rationale": "why this is the correct next step",
+  "instructions_for_worker": "specific instructions for the next worker, if any",
+  "questions_for_user": ["question"],
+  "risk_level": "low | medium | high",
+  "requires_human_input": false
+}}
+
+Non-negotiable guardrails that the backend also enforces:
+- Never mark a ticket Done. Only the human can approve Done.
+- Never develop without an approved execution brief and isolated worktree.
+- Ask the user questions before implementation if required information is missing.
+- Respect max review rounds.
+- Prefer the smallest safe next action.
+
+Ticket #{work_item.id}: {work_item.title}
+Status: {work_item.status.value}
+Review round: {work_item.review_round}/{work_item.max_review_rounds}
+Brief approved: {bool(work_item.brief_approved_at)}
+
+Execution brief:
+{work_item.execution_brief or "No execution brief"}
+
+Comments:
+{_comments_for_prompt(db, work_item.id)}
+
+Current graph state:
+{json.dumps(_state_summary(state), indent=2)}
+
+Plan:
+{json.dumps(state.get("plan") or {}, indent=2)}
+
+Plan Review:
+{json.dumps(state.get("plan_review") or {}, indent=2)}
+
+Implementation Review:
+{json.dumps(state.get("review") or {}, indent=2)}
+""".strip()
+
+
+def run_cto_decision(db: Session, work_item: WorkItem, state: WorkflowState) -> dict[str, Any]:
+    if _fake_agents_enabled():
+        decision = _fake_cto_decision(work_item, state)
+        run = _create_run(
+            db,
+            work_item.id,
+            AgentType.SYSTEM,
+            {"phase": "cto_decision", "state": _state_summary(state)},
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "cto_decision",
+            GRAPH_NODES["cto_decision"],
+            "running",
+            "CTO supervisor is deciding the next action",
+            agent_run_id=run.id,
+            current_agent_status="Development · CTO deciding",
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "cto_decision",
+            GRAPH_NODES["cto_decision"],
+            "output",
+            f"CTO selected `{decision['next_action']}`: {decision['rationale']}",
+            agent_run_id=run.id,
+            payload_json={"chunk": json.dumps(decision, indent=2), "streams": ["stdout"]},
+        )
+        _complete_run(db, run, {"normalized": decision})
+        create_graph_event(
+            db,
+            work_item.id,
+            "cto_decision",
+            GRAPH_NODES["cto_decision"],
+            "success",
+            f"CTO selected `{decision['next_action']}`",
+            severity=EventSeverity.SUCCESS,
+            agent_run_id=run.id,
+        )
+        return decision
+
+    prompt = _build_cto_prompt(db, work_item, state)
+    run = _create_run(db, work_item.id, AgentType.SYSTEM, {"prompt": prompt, "phase": "cto_decision"})
+    command = _cto_command(prompt)
+    try:
+        result = _run_streamed_process(
+            db,
+            work_item,
+            node_id="cto_decision",
+            command=command,
+            cwd=work_item.worktree_path or work_item.project.repo_path or ".",
+            agent_run_id=run.id,
+            timeout=_agent_timeout(),
+        )
+    except WorkflowError as exc:
+        _fail_run(db, run, str(exc))
+        raise
+    output_json = {
+        "command": command[:-1],
+        "stdout": _truncate(result.stdout),
+        "stderr": _truncate(result.stderr),
+        "parsed": _extract_json_object(result.stdout or ""),
+    }
+    decision = _normal_cto_decision(output_json.get("parsed"), "block")
+    output_json["normalized"] = decision
+    if result.returncode != 0:
+        _fail_run(db, run, "CTO decision command failed", output_json)
+        raise WorkflowError((result.stderr or result.stdout or "CTO decision command failed").strip())
+    _complete_run(db, run, output_json)
+    create_decision(
+        db,
+        work_item.id,
+        f"CTO selected `{decision['next_action']}`: {decision['rationale']}",
+        decision_type=DecisionType.IMPLEMENTATION_CHOICE,
+        source=DecisionSource.SYSTEM,
+        blocking=decision["next_action"] in {"ask_user", "block"},
+        rationale=decision.get("instructions_for_worker"),
+        agent_run_id=run.id,
+    )
+    return decision
+
+
+def cto_decide_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "guarded_action": "end", "blocked": True}
+        step_count = int(state.get("step_count", 0)) + 1
+        decision = run_cto_decision(db, work_item, {**state, "step_count": step_count})
+        return {
+            **state,
+            "step_count": step_count,
+            "cto_decision": decision,
+            "action": decision["next_action"],
+            "questions_pending": bool(decision.get("questions_for_user")) or bool(state.get("questions_pending")),
+        }
+
+
+def guardrails_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "guarded_action": "end", "blocked": True}
+
+        action = _normal_cto_action(state.get("action"))
+        reason = "CTO action allowed."
+        if int(state.get("step_count", 0)) > 40:
+            action = "block"
+            reason = "Guardrail stopped the workflow after too many supervisor steps."
+        elif work_item.brief_approved_at is None:
+            action = "block"
+            reason = "Guardrail blocked work because the execution brief is not approved."
+        elif action != "prepare_worktree" and not state.get("worktree_ready") and not work_item.worktree_path:
+            action = "prepare_worktree"
+            reason = "Guardrail requires an isolated worktree before agent work."
+        elif action in {"plan_review", "develop", "collect_files", "run_tests", "review", "adjust", "human_review"} and not state.get("plan"):
+            action = "plan"
+            reason = "Guardrail requires a plan before downstream work."
+        elif action in {"develop", "collect_files", "run_tests", "review", "adjust", "human_review"} and not state.get("plan_review"):
+            action = "plan_review"
+            reason = "Guardrail requires plan review before implementation."
+        elif action == "ask_user" and not state.get("questions_pending"):
+            action = "develop"
+            reason = "Guardrail found no pending questions, so development can continue."
+        elif action in {"collect_files", "run_tests", "review"} and not state.get("developed"):
+            action = "develop"
+            reason = "Guardrail requires implementation before files, tests, or review."
+        elif action == "review" and not state.get("tests_done"):
+            action = "run_tests"
+            reason = "Guardrail requires tests before agent review."
+        elif action == "adjust":
+            if not state.get("review"):
+                action = "review"
+                reason = "Guardrail requires a review before adjustment."
+            elif not _latest_review_has_blocking_findings(state.get("review")):
+                action = "human_review"
+                reason = "Guardrail found no blocking findings to adjust."
+            elif work_item.review_round >= work_item.max_review_rounds:
+                action = "block"
+                reason = "Guardrail blocked work because max review rounds were reached."
+        elif action == "human_review":
+            if not state.get("review"):
+                action = "review"
+                reason = "Guardrail requires agent review before human review."
+            elif _latest_review_has_blocking_findings(state.get("review")):
+                action = "adjust" if work_item.review_round < work_item.max_review_rounds else "block"
+                reason = "Guardrail prevented Human Review while blocking findings remain."
+
+        create_graph_event(
+            db,
+            work_item.id,
+            "guardrails",
+            GRAPH_NODES["guardrails"],
+            "running",
+            "Validating CTO decision against workflow guardrails",
+            current_agent_status="Development · guardrails",
+        )
+        create_graph_event(
+            db,
+            work_item.id,
+            "guardrails",
+            GRAPH_NODES["guardrails"],
+            "success",
+            f"Guardrails routed to `{action}`. {reason}",
+            severity=EventSeverity.SUCCESS if action != "block" else EventSeverity.WARNING,
+            payload_json={"action": action, "reason": reason},
+        )
+        return {**state, "guarded_action": action, "guardrail_reason": reason}
+
+
+def route_guarded_action(state: WorkflowState) -> str:
+    action = state.get("guarded_action", "block")
+    return action if action in CTO_ACTIONS else "block"
+
+
+def prepare_worktree_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        create_graph_event(
+            db,
+            work_item.id,
+            "prepare_worktree",
+            GRAPH_NODES["prepare_worktree"],
+            "running",
+            "Preparing isolated git worktree",
+            current_agent_status="Prepare Worktree · running",
+        )
+        try:
+            ensure_worktree(db, work_item)
+        except Exception as exc:
+            create_graph_event(
+                db,
+                work_item.id,
+                "prepare_worktree",
+                GRAPH_NODES["prepare_worktree"],
+                "error",
+                f"Worktree preparation failed: {exc}",
+                severity=EventSeverity.ERROR,
+                current_agent_status="Prepare Worktree · failed",
+            )
+            raise
+        create_graph_event(
+            db,
+            work_item.id,
+            "prepare_worktree",
+            GRAPH_NODES["prepare_worktree"],
+            "success",
+            "Isolated git worktree is ready",
+            severity=EventSeverity.SUCCESS,
+            payload_json={"worktree_path": work_item.worktree_path, "branch_name": work_item.branch_name},
+        )
+        return {**state, "worktree_ready": True}
+
+
+def plan_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        plan = run_claude_plan(db, work_item)
+        questions_pending = bool(plan.get("questions_for_user"))
+        return {**state, "plan": plan, "questions_pending": questions_pending}
+
+
+def plan_review_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        review = run_codex_plan_review(db, work_item, state.get("plan") or {})
+        questions_pending = bool(state.get("questions_pending")) or bool(review.get("questions_for_user")) or review.get("verdict") in {"needs_user", "unsafe"}
+        return {**state, "plan_review": review, "questions_pending": questions_pending}
+
+
+def questions_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        route_after_plan_review(db, work_item, state.get("plan") or {}, state.get("plan_review") or {})
+        return {**state, "blocked": True, "block_reason": "Waiting for user answer"}
+
+
+def develop_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        run = run_claude(db, work_item, state.get("plan"), state.get("plan_review"))
+        return {**state, "developed": True, "claude_run_id": run.id}
+
+
+def collect_files_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        collect_file_changes(db, work_item, state.get("claude_run_id"))
+        return {**state, "files_collected": True}
+
+
+def tests_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        run_tests(db, work_item)
+        return {**state, "tests_done": True}
+
+
+def review_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        work_item.status = WorkItemStatus.AGENT_REVIEW
+        work_item.current_agent_status = "Development · agent review"
+        db.commit()
+        create_event(
+            db,
+            work_item.id,
+            "agent_review_started",
+            "Moved to Agent Review",
+            current_agent_status="Development · agent review",
+        )
+        review = run_codex_review(db, work_item)
+        return {**state, "review": review}
+
+
+def adjust_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        if work_item.review_round >= work_item.max_review_rounds:
+            return {**state, "blocked": True, "block_reason": "Max review rounds reached"}
+        work_item.review_round += 1
+        work_item.status = WorkItemStatus.IN_DEVELOPMENT
+        work_item.current_agent_status = f"Development · adjustment round {work_item.review_round}"
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "adjust",
+            GRAPH_NODES["adjust"],
+            "running",
+            f"Adjustment round {work_item.review_round} started",
+            severity=EventSeverity.WARNING,
+            payload_json={"review_round": work_item.review_round},
+            current_agent_status=f"Development · adjustment round {work_item.review_round}",
+        )
+        create_event(
+            db,
+            work_item.id,
+            "revision_started",
+            f"Blocking findings found; starting adjustment round {work_item.review_round}",
+            severity=EventSeverity.WARNING,
+            current_agent_status=f"Development · adjustment round {work_item.review_round}",
+        )
+        return {
+            **state,
+            "developed": False,
+            "files_collected": False,
+            "tests_done": False,
+            "review": {},
+        }
+
+
+def human_review_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        work_item.status = WorkItemStatus.HUMAN_REVIEW
+        work_item.current_agent_status = "Review · waiting for human approval"
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "human_review",
+            GRAPH_NODES["human_review"],
+            "running",
+            "Waiting for human approval",
+            severity=EventSeverity.SUCCESS,
+            current_agent_status="Review · waiting for human approval",
+        )
+        create_event(
+            db,
+            work_item.id,
+            "moved_to_human_review",
+            "Moved to Human Review by CTO supervisor decision",
+            severity=EventSeverity.SUCCESS,
+            current_agent_status="Review · waiting for human approval",
+        )
+        return {**state, "guarded_action": "end"}
+
+
+def block_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        reason = state.get("block_reason") or state.get("guardrail_reason") or "CTO supervisor blocked the workflow."
+        work_item.status = WorkItemStatus.BLOCKED
+        work_item.current_agent_status = f"Development · blocked: {reason}"
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "guardrails",
+            GRAPH_NODES["guardrails"],
+            "error",
+            reason,
+            severity=EventSeverity.ERROR,
+            current_agent_status=f"Development · blocked: {reason}",
+        )
+        create_event(
+            db,
+            work_item.id,
+            "failed",
+            reason,
+            severity=EventSeverity.ERROR,
+            current_agent_status=f"Development · blocked: {reason}",
+        )
+        return {**state, "blocked": True, "block_reason": reason}
+
+
+def build_agentic_workflow_graph():
+    graph = StateGraph(WorkflowState)
+    graph.add_node("cto_decide", cto_decide_node)
+    graph.add_node("guardrails", guardrails_node)
+    graph.add_node("prepare_worktree", prepare_worktree_node)
+    graph.add_node("plan", plan_node)
+    graph.add_node("plan_review", plan_review_node)
+    graph.add_node("ask_user", questions_node)
+    graph.add_node("develop", develop_node)
+    graph.add_node("collect_files", collect_files_node)
+    graph.add_node("run_tests", tests_node)
+    graph.add_node("review", review_node)
+    graph.add_node("adjust", adjust_node)
+    graph.add_node("human_review", human_review_node)
+    graph.add_node("block", block_node)
+
+    graph.add_edge(START, "cto_decide")
+    graph.add_edge("cto_decide", "guardrails")
+    graph.add_conditional_edges(
+        "guardrails",
+        route_guarded_action,
+        {
+            "prepare_worktree": "prepare_worktree",
+            "plan": "plan",
+            "plan_review": "plan_review",
+            "ask_user": "ask_user",
+            "develop": "develop",
+            "collect_files": "collect_files",
+            "run_tests": "run_tests",
+            "review": "review",
+            "adjust": "adjust",
+            "human_review": "human_review",
+            "block": "block",
+        },
+    )
+    for node in [
+        "prepare_worktree",
+        "plan",
+        "plan_review",
+        "develop",
+        "collect_files",
+        "run_tests",
+        "review",
+        "adjust",
+    ]:
+        graph.add_edge(node, "cto_decide")
+    graph.add_edge("ask_user", END)
+    graph.add_edge("human_review", END)
+    graph.add_edge("block", END)
+    return graph.compile()
+
+
+def execute_workflow(work_item_id: int) -> None:
+    try:
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, work_item_id)
+            if work_item is None:
+                return
+            validate_ready_for_implementation(work_item)
+            work_item.status = WorkItemStatus.IN_DEVELOPMENT
+            work_item.current_agent_status = "Implementation starting"
+            db.commit()
+            create_event(
+                db,
+                work_item.id,
+                "workflow_started",
+                "Implementation workflow started",
+                current_agent_status="Implementation starting",
+            )
+        workflow_graph = build_agentic_workflow_graph()
+        workflow_graph.invoke(
+            {"work_item_id": work_item_id, "step_count": 0},
+            config={"recursion_limit": 80},
+        )
+    except Exception as exc:  # noqa: BLE001 - background task must persist failures.
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, work_item_id)
+            if work_item is None:
+                return
+            work_item.status = WorkItemStatus.BLOCKED
+            work_item.current_agent_status = "Blocked · workflow failed"
+            db.commit()
+            create_event(
+                db,
+                work_item_id,
+                "failed",
+                f"Workflow failed: {exc}",
+                severity=EventSeverity.ERROR,
+                current_agent_status="Blocked · workflow failed",
+            )
+
+
+def reject_and_restart(work_item_id: int, comment: str) -> None:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, work_item_id)
+        if work_item is None:
+            return
+        create_comment(db, work_item_id, comment, author_type=CommentAuthorType.HUMAN)
+        create_decision(
+            db,
+            work_item_id,
+            "Human rejected the result and requested revision.",
+            decision_type=DecisionType.HUMAN_OVERRIDE,
+            source=DecisionSource.HUMAN,
+            blocking=True,
+            rationale=comment,
+        )
+    execute_workflow(work_item_id)
