@@ -321,15 +321,36 @@ code, pre, .ticket-id, .workspace-chip { font-family: "JetBrains Mono", ui-monos
 .card--blocked { border-color: #fecaca; box-shadow: 0 0 0 1px rgba(220, 38, 38, 0.12), var(--shadow-md); }
 .card--hitl { cursor: default; }
 .card--blocked .live-line { color: #b91c1c; }
-.card--blocked .agent-strip { background: rgba(220, 38, 38, 0.12); }
-.card--blocked .agent-strip__fill { background: #dc2626; animation: none; width: 100%; }
-.agent-strip { position: absolute; inset: 0 0 auto; height: 3px; background: rgba(79, 70, 229, 0.12); }
-.agent-strip__fill { width: 72%; height: 100%; background: var(--accent); animation: working 1.2s ease-in-out infinite alternate; }
-@keyframes working { from { width: 22%; } to { width: 94%; } }
+.card > :not(.agent-trace) { position: relative; z-index: 1; }
+.agent-trace { position: absolute; inset: 0; z-index: 0; width: 100%; height: 100%; pointer-events: none; }
+.agent-trace__path { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linecap: round; stroke-dasharray: 18 82; animation: trace-card 1.8s linear infinite; }
+.card--blocked .agent-trace__path { stroke: #dc2626; stroke-dasharray: 100 0; animation: none; }
+@keyframes trace-card { to { stroke-dashoffset: -100; } }
+@media (prefers-reduced-motion: reduce) {
+  .agent-trace__path, .agent-dot, .skeleton-card { animation: none; }
+}
 .ticket-id { font-size: 10.5px; font-weight: 700; background: #f1f5f9; color: #475569; border-radius: 5px; padding: 3px 7px; }
+.card-metrics { display: flex; align-items: center; gap: 4px; }
+.metric-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 32px;
+  justify-content: center;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-soft);
+  color: var(--text-muted);
+  padding: 3px 7px;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+.metric-badge svg { width: 12px; height: 12px; stroke-width: 2.4; }
+.metric-badge--danger { border-color: #fecaca; background: #fee2e2; color: #991b1b; }
 .card__title { margin: 10px 0 6px; font-size: 14px; line-height: 1.3; letter-spacing: -0.01em; }
 .card__desc { margin: 0 0 10px; color: var(--text-soft); font-size: 12.5px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.live-line { display: flex; align-items: center; gap: 7px; color: var(--accent); font-size: 11.5px; font-weight: 700; min-height: 17px; margin-bottom: 10px; }
+.live-line { display: flex; align-items: center; gap: 7px; color: var(--accent); font-size: 11.5px; font-weight: 700; min-height: 17px; margin-bottom: 0; }
 .live-line--warning { color: #b45309; }
 .live-line--blocked { color: #b91c1c; }
 .live-line--review { color: #7c3aed; }
@@ -337,11 +358,10 @@ code, pre, .ticket-id, .workspace-chip { font-family: "JetBrains Mono", ui-monos
 .live-line--idle { color: var(--text-muted); }
 .agent-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: blink 1.15s ease-in-out infinite; flex: none; }
 @keyframes blink { 50% { opacity: 0.35; transform: scale(0.7); } }
-.card__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .hitl-card {
   display: grid;
   gap: 9px;
-  margin: 10px 0 11px;
+  margin: 10px 0 0;
   padding: 11px;
   border: 1px solid #fecaca;
   border-radius: 12px;
@@ -361,7 +381,6 @@ code, pre, .ticket-id, .workspace-chip { font-family: "JetBrains Mono", ui-monos
 .hitl-card ul { margin: 0; padding-left: 18px; color: var(--text-soft); line-height: 1.42; font-size: 12.5px; }
 .hitl-card li + li { margin-top: 5px; }
 .hitl-card textarea { min-height: 74px; font-size: 12.5px; }
-.badge-row { display: flex; gap: 4px; }
 .mini-badge { border-radius: 999px; padding: 3px 7px; background: var(--surface-soft); border: 1px solid var(--border); color: var(--text-soft); font-size: 10.5px; font-weight: 800; text-transform: uppercase; }
 .empty, .empty-state, .muted-box {
   display: grid;

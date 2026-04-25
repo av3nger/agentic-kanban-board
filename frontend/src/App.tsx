@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { ChevronUp, Folder } from 'lucide-react'
+import { ChevronUp, Folder, MessageCircle, Scale, TriangleAlert } from 'lucide-react'
 import { toast } from 'sonner'
 
 import {
@@ -15,7 +15,6 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog'
-import { Badge as UIBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import {
@@ -810,7 +809,7 @@ function Board({
     <section>
       <PageHead
         title="Development Board"
-        subtitle={project ? `${project.name} · Backlog → Development → Review → Done.` : 'Loading project'}
+        subtitle={project ? project.name : 'Loading project'}
         action={<CreateTicket projectId={projectId} onCreated={(ticket) => onChanged(ticket.id)} />}
       />
       <div className="board">
@@ -930,10 +929,32 @@ function TicketCard({
       onDragEnd={onDragEnd}
       onClick={onOpen}
     >
-      {(active || blocked) && <div className="agent-strip"><div className="agent-strip__fill" /></div>}
+      {(active || blocked) && (
+        <svg className="agent-trace" aria-hidden="true">
+          <rect className="agent-trace__path" x="0.75" y="0.75" width="calc(100% - 1.5px)" height="calc(100% - 1.5px)" rx="11.25" ry="11.25" pathLength="100" />
+        </svg>
+      )}
       <div className="card__head">
         <span className="ticket-id">TICKET-{ticket.id}</span>
-        <UIBadge variant={blocked ? 'destructive' : active ? 'default' : 'secondary'}>{STATUS_LABELS[ticket.status]}</UIBadge>
+        <span className="card-metrics" aria-label="Ticket activity metrics">
+          <MetricBadge
+            icon={<MessageCircle aria-hidden="true" />}
+            value={ticket.comment_count}
+            label={pluralize(ticket.comment_count, 'comment')}
+          />
+          <MetricBadge
+            icon={<TriangleAlert aria-hidden="true" />}
+            value={ticket.review_finding_count}
+            label={findingMetricLabel(ticket.review_finding_count, ticket.open_blocking_finding_count)}
+            danger={ticket.open_blocking_finding_count > 0}
+          />
+          <MetricBadge
+            icon={<Scale aria-hidden="true" />}
+            value={ticket.blocking_decision_count}
+            label={pluralize(ticket.blocking_decision_count, 'blocking decision')}
+            danger={ticket.blocking_decision_count > 0}
+          />
+        </span>
       </div>
       <h3 className="card__title">{ticket.title}</h3>
       <p className="card__desc">{ticket.description || 'No description provided.'}</p>
@@ -973,15 +994,37 @@ function TicketCard({
           </div>
         </form>
       )}
-      <div className="card__foot">
-        <span className="badge-row">
-          <Badge label="C" value={ticket.comment_count} />
-          <Badge label="F" value={ticket.review_finding_count} danger={ticket.open_blocking_finding_count > 0} />
-          <Badge label="D" value={ticket.blocking_decision_count} danger={ticket.blocking_decision_count > 0} />
-        </span>
-      </div>
     </article>
   )
+}
+
+function MetricBadge({
+  icon,
+  value,
+  label,
+  danger = false,
+}: {
+  icon: ReactNode
+  value: number
+  label: string
+  danger?: boolean
+}) {
+  return (
+    <span className={`metric-badge ${danger ? 'metric-badge--danger' : ''}`} title={label} aria-label={label}>
+      {icon}
+      <span>{value}</span>
+    </span>
+  )
+}
+
+function pluralize(count: number, singular: string) {
+  return `${count} ${singular}${count === 1 ? '' : 's'}`
+}
+
+function findingMetricLabel(openFindings: number, openBlockingFindings: number) {
+  const findingLabel = pluralize(openFindings, 'open review finding')
+  if (openBlockingFindings === 0) return findingLabel
+  return `${findingLabel}, ${pluralize(openBlockingFindings, 'blocking finding')}`
 }
 
 function useProjectSse(projectId: number, onError: (message: string) => void) {
@@ -1523,8 +1566,19 @@ function statusForNode(trace: ExecutionTraceStep[], nodeId: string): ArtifactSta
   return latestStepForNode(trace, nodeId)?.status ?? 'pending'
 }
 
+const FRIENDLY_COMPLETION_MESSAGES: Record<string, string> = {
+  claude_plan: 'Plan ready',
+  codex_plan_review: 'Plan reviewed',
+  claude_development: 'Implementation complete',
+  agent_review: 'Review complete',
+}
+
 function messageForNode(trace: ExecutionTraceStep[], nodeId: string) {
-  return latestStepForNode(trace, nodeId)?.message ?? ''
+  const message = latestStepForNode(trace, nodeId)?.message ?? ''
+  if (/ completed with exit code 0$/i.test(message)) {
+    return FRIENDLY_COMPLETION_MESSAGES[nodeId] ?? 'Complete'
+  }
+  return message
 }
 
 function isExecutionPayloadStatus(status: string): status is ExecutionPayloadStatus {
@@ -1811,10 +1865,6 @@ function Panel({ title, aside, children }: { title: string; aside?: string; chil
       {children}
     </Card>
   )
-}
-
-function Badge({ label, value, danger = false }: { label: string; value: number; danger?: boolean }) {
-  return <UIBadge variant={danger ? 'destructive' : 'outline'}>{label}:{value}</UIBadge>
 }
 
 function Metric({ label, value }: { label: string; value: number }) {

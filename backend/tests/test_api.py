@@ -10,6 +10,7 @@ from app.workflow import (
     _claude_plan_command,
     _codex_plan_review_command,
     _codex_review_command,
+    _completion_message,
     _cto_command,
 )
 
@@ -34,14 +35,14 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
     ]:
         monkeypatch.delenv(name, raising=False)
 
-    assert _cto_command("prompt")[:-1] == ["claude", "-p", "--model", "opus", "--effort", "max"]
+    assert _cto_command("prompt")[:-1] == ["claude", "-p", "--model", "opus", "--effort", "high"]
     assert _claude_plan_command("prompt")[:-1] == [
         "claude",
         "-p",
         "--model",
         "opus",
         "--effort",
-        "max",
+        "xhigh",
         "--permission-mode",
         "plan",
     ]
@@ -51,7 +52,7 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
         "--model",
         "opus",
         "--effort",
-        "xhigh",
+        "high",
     ]
     assert _codex_plan_review_command("prompt")[:-1] == [
         "codex",
@@ -59,7 +60,7 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
         "--model",
         "gpt-5.5",
         "-c",
-        'model_reasoning_effort="max"',
+        'model_reasoning_effort="high"',
         "--sandbox",
         "read-only",
         "--color",
@@ -77,6 +78,22 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
         "--color",
         "never",
     ]
+
+    monkeypatch.setenv("CLAUDE_PLANNING_EFFORT", "max")
+    monkeypatch.setenv("CODEX_PLANNING_EFFORT", "max")
+    assert _claude_plan_command("prompt")[:-1][5] == "xhigh"
+    assert _codex_plan_review_command("prompt")[:-1][5] == 'model_reasoning_effort="high"'
+
+    monkeypatch.setenv("CODEX_PLANNING_EFFORT", "xhigh")
+    assert _codex_plan_review_command("prompt")[:-1][5] == 'model_reasoning_effort="high"'
+
+
+def test_streamed_process_completion_messages_hide_success_exit_code() -> None:
+    assert _completion_message("claude_plan", "Plan", 0) == "Plan ready"
+    assert _completion_message("codex_plan_review", "Plan Review", 0) == "Plan reviewed"
+    assert _completion_message("claude_development", "Develop", 0) == "Implementation complete"
+    assert _completion_message("agent_review", "Agent Review", 0) == "Review complete"
+    assert _completion_message("claude_plan", "Plan", 1) == "Plan failed with exit code 1"
 
 
 def init_git_repo(path: Path) -> None:

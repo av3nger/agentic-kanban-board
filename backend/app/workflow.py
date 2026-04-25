@@ -169,6 +169,16 @@ def _command_from_env(name: str) -> list[str] | None:
     return shlex.split(value)
 
 
+def _claude_effort_from_env(name: str, default: str) -> str:
+    effort = os.getenv(name, default).strip()
+    return default if effort == "max" else effort
+
+
+def _codex_effort_from_env(name: str, default: str) -> str:
+    effort = os.getenv(name, default).strip()
+    return "high" if effort in {"max", "xhigh"} else effort
+
+
 def _claude_command(
     prompt: str,
     *,
@@ -189,7 +199,7 @@ def _claude_command(
         "--model",
         os.getenv(model_env, default_model),
         "--effort",
-        os.getenv(effort_env, default_effort),
+        _claude_effort_from_env(effort_env, default_effort),
     ]
     if permission_mode:
         command.extend(["--permission-mode", permission_mode])
@@ -217,7 +227,7 @@ def _codex_command(
         "--model",
         os.getenv(model_env, default_model),
         "-c",
-        f'model_reasoning_effort="{os.getenv(effort_env, default_effort)}"',
+        f'model_reasoning_effort="{_codex_effort_from_env(effort_env, default_effort)}"',
         "--sandbox",
         sandbox,
         "--color",
@@ -236,7 +246,7 @@ def _cto_command(prompt: str) -> list[str]:
         model_env="CTO_MODEL",
         effort_env="CTO_EFFORT",
         default_model=os.getenv("CLAUDE_PLANNING_MODEL", "opus"),
-        default_effort=os.getenv("CLAUDE_PLANNING_EFFORT", "max"),
+        default_effort="high",
     )
 
 
@@ -247,7 +257,7 @@ def _claude_plan_command(prompt: str) -> list[str]:
         model_env="CLAUDE_PLANNING_MODEL",
         effort_env="CLAUDE_PLANNING_EFFORT",
         default_model="opus",
-        default_effort="max",
+        default_effort="xhigh",
         permission_mode="plan",
     )
 
@@ -259,7 +269,7 @@ def _claude_build_command(prompt: str) -> list[str]:
         model_env="CLAUDE_BUILD_MODEL",
         effort_env="CLAUDE_BUILD_EFFORT",
         default_model="opus",
-        default_effort="xhigh",
+        default_effort="high",
     )
 
 
@@ -270,7 +280,7 @@ def _codex_plan_review_command(prompt: str) -> list[str]:
         model_env="CODEX_PLANNING_MODEL",
         effort_env="CODEX_PLANNING_EFFORT",
         default_model="gpt-5.5",
-        default_effort="max",
+        default_effort="high",
     )
 
 
@@ -321,6 +331,18 @@ def _format_command(command: list[str] | str) -> str:
         return _truncate(command, 1000) or command
     parts = [shlex.quote(_truncate(part, 160) or part) for part in command]
     return _truncate(" ".join(parts), 1000) or " ".join(parts)
+
+
+def _completion_message(node_id: str, node_label: str, returncode: int) -> str:
+    if returncode != 0:
+        return f"{node_label} failed with exit code {returncode}"
+    success_messages = {
+        "claude_plan": "Plan ready",
+        "codex_plan_review": "Plan reviewed",
+        "claude_development": "Implementation complete",
+        "agent_review": "Review complete",
+    }
+    return success_messages.get(node_id, f"{node_label} complete")
 
 
 def _run_streamed_process(
@@ -454,7 +476,7 @@ def _run_streamed_process(
         node_id,
         node_label,
         status,
-        f"{node_label} {'completed' if returncode == 0 else 'failed'} with exit code {returncode}",
+        _completion_message(node_id, node_label, returncode),
         severity=EventSeverity.SUCCESS if returncode == 0 else EventSeverity.ERROR,
         agent_run_id=agent_run_id,
         payload_json={"exit_code": returncode, "elapsed_ms": elapsed_ms, "command": command_text},
