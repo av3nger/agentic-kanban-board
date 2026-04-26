@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
+from app.agent_runners import (
+    AgentRunRequest,
+    CliAgentRunner,
+    StreamedProcessResult,
+    WorkflowError,
+    _agent_no_output_timeout,
+)
 from app.database import SessionLocal
 from app.models import (
+    AgentEvent,
     AgentRun,
     AgentRunStatus,
     AgentType,
@@ -26,6 +36,9 @@ from app.workflow import (
     _completion_message,
     _cto_command,
     _detect_permission_blocked_output,
+    guardrails_node,
+    run_claude_plan,
+    run_codex_plan_review,
 )
 
 
@@ -46,10 +59,25 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
         "CLAUDE_BUILD_EFFORT",
         "CODEX_BUILD_MODEL",
         "CODEX_BUILD_EFFORT",
+        "CLAUDE_STREAM_JSON",
+        "CTO_STREAM_JSON",
+        "CLAUDE_PLAN_STREAM_JSON",
+        "CLAUDE_BUILD_STREAM_JSON",
     ]:
         monkeypatch.delenv(name, raising=False)
 
-    assert _cto_command("prompt")[:-1] == ["claude", "-p", "--model", "opus", "--effort", "high"]
+    assert _cto_command("prompt")[:-1] == [
+        "claude",
+        "-p",
+        "--model",
+        "opus",
+        "--effort",
+        "high",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-hook-events",
+    ]
     assert _claude_plan_command("prompt")[:-1] == [
         "claude",
         "-p",
@@ -59,6 +87,10 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
         "xhigh",
         "--permission-mode",
         "plan",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-hook-events",
     ]
     build_command = _claude_build_command("prompt", worktree_path="/tmp/worktree")
     assert build_command[:6] == [
@@ -74,6 +106,9 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
     assert build_command[build_command.index("--permission-mode") + 1] == "acceptEdits"
     assert build_command[build_command.index("--add-dir") + 1] == "/tmp/worktree"
     assert build_command[build_command.index("--add-dir") + 2] == "--"
+    assert build_command[build_command.index("--output-format") + 1] == "stream-json"
+    assert "--verbose" in build_command
+    assert "--include-hook-events" in build_command
     assert "Edit" in build_command[build_command.index("--allowedTools") + 1]
     assert build_command[-1] == "prompt"
     assert _codex_plan_review_command("prompt")[:-1] == [
@@ -110,6 +145,17 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
     assert _codex_plan_review_command("prompt")[:-1][5] == 'model_reasoning_effort="high"'
 
 
+def test_claude_stream_json_can_be_disabled_per_phase(monkeypatch) -> None:
+    monkeypatch.delenv("CLAUDE_PLAN_COMMAND", raising=False)
+    monkeypatch.setenv("CLAUDE_STREAM_JSON", "1")
+    monkeypatch.setenv("CLAUDE_PLAN_STREAM_JSON", "0")
+
+    command = _claude_plan_command("prompt")
+
+    assert "--output-format" not in command
+    assert command[-1] == "prompt"
+
+
 def test_streamed_process_completion_messages_hide_success_exit_code() -> None:
     assert _completion_message("claude_plan", "Plan", 0) == "Plan ready"
     assert _completion_message("codex_plan_review", "Plan Review", 0) == "Plan reviewed"
@@ -122,6 +168,110 @@ def test_permission_blocked_claude_output_is_detected() -> None:
     output = "Claude reports that no code changes were made because file write/edit operations were blocked."
 
     assert _detect_permission_blocked_output(output, "") == output
+
+
+def test_agent_no_output_timeout_defaults_to_five_minute_watchdog(monkeypatch) -> None:
+    monkeypatch.delenv("AGENT_NO_OUTPUT_TIMEOUT_SECONDS", raising=False)
+    assert _agent_no_output_timeout() == 300
+
+    monkeypatch.setenv("AGENT_NO_OUTPUT_TIMEOUT_SECONDS", "0")
+    assert _agent_no_output_timeout() is None
+
+
+def test_cli_agent_runner_aborts_silent_process(client: TestClient, tmp_path: Path) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        runner = CliAgentRunner(no_output_timeout=0.1)
+
+        with pytest.raises(WorkflowError, match="produced no output"):
+            runner.run(
+                db,
+                item,
+                AgentRunRequest(
+                    node_id="claude_development",
+                    command=[sys.executable, "-c", "import time; time.sleep(2)"],
+                    cwd=tmp_path,
+                    agent_run_id=None,
+                    timeout=10,
+                ),
+            )
+
+        failed_event = (
+            db.query(AgentEvent)
+            .filter(
+                AgentEvent.work_item_id == item.id,
+                AgentEvent.event_type == "graph_node_failed",
+            )
+            .one()
+        )
+        assert "produced no output" in failed_event.message
+
+
+def test_cli_agent_runner_can_disable_silence_watchdog(client: TestClient, tmp_path: Path) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        runner = CliAgentRunner(no_output_timeout=0.1)
+
+        result = runner.run(
+            db,
+            item,
+            AgentRunRequest(
+                node_id="codex_plan_review",
+                command=[sys.executable, "-c", "import time; time.sleep(0.2); print('ok')"],
+                cwd=tmp_path,
+                agent_run_id=None,
+                timeout=10,
+                use_no_output_timeout=False,
+            ),
+        )
+
+        assert result.returncode == 0
+        assert result.stdout.strip() == "ok"
+
+
+def test_cli_agent_runner_parses_claude_stream_output(client: TestClient, tmp_path: Path) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        runner = CliAgentRunner(no_output_timeout=1)
+        result = runner.run(
+            db,
+            item,
+            AgentRunRequest(
+                node_id="claude_development",
+                node_label="Develop",
+                command=[
+                    sys.executable,
+                    "-c",
+                    "import json; print(json.dumps({'type':'result','result':'{\"summary\":\"done\"}'}))",
+                ],
+                cwd=tmp_path,
+                agent_run_id=None,
+                timeout=10,
+                parse_claude_stream=True,
+                redact_command_last_arg=False,
+            ),
+        )
+
+        assert result.structured_output == '{"summary":"done"}'
+        messages = [
+            event.message
+            for event in db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
+            .all()
+        ]
+        assert 'Claude completed: {"summary":"done"}' in messages
 
 
 def init_git_repo(path: Path) -> None:
@@ -581,6 +731,190 @@ def test_workflow_emits_graph_execution_events(client: TestClient, tmp_path: Pat
     assert "human_review" in node_ids
     assert any(event["event_type"] == "graph_node_output" for event in graph_events)
     assert client.get(f"/work-items/{ticket['id']}").json()["status"] == "human_review"
+
+
+def test_claude_plan_without_json_fails_instead_of_empty_default(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("USE_ECC_PLAN_COMMAND", "0")
+
+    def fake_run_agent_command(*args, **kwargs) -> StreamedProcessResult:
+        return StreamedProcessResult(
+            returncode=0,
+            stdout="Plan written to /tmp/plan.md, but no JSON was emitted.",
+            stderr="",
+            structured_output=None,
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Needs real plan")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        with pytest.raises(WorkflowError, match="parseable JSON"):
+            run_claude_plan(db, item)
+
+        run = db.query(AgentRun).filter(AgentRun.work_item_id == item.id).one()
+        assert run.status == AgentRunStatus.FAILED
+
+
+def test_claude_plan_with_no_steps_or_questions_fails(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("USE_ECC_PLAN_COMMAND", "0")
+
+    def fake_run_agent_command(*args, **kwargs) -> StreamedProcessResult:
+        return StreamedProcessResult(
+            returncode=0,
+            stdout='{"summary":"empty","steps":[],"questions_for_user":[]}',
+            stderr="",
+            structured_output=None,
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Needs actionable plan")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        with pytest.raises(WorkflowError, match="actionable"):
+            run_claude_plan(db, item)
+
+        run = db.query(AgentRun).filter(AgentRun.work_item_id == item.id).one()
+        assert run.status == AgentRunStatus.FAILED
+
+
+def test_guardrails_route_empty_plan_back_to_planning(client: TestClient, tmp_path: Path) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Reject empty plan")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "develop",
+        "worktree_ready": True,
+        "plan": {"summary": "empty", "steps": [], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "ok"},
+    }
+
+    routed = guardrails_node(state)
+
+    assert routed["guarded_action"] == "plan"
+    assert "actionable plan" in routed["guardrail_reason"]
+
+
+def test_guardrails_route_revise_plan_review_back_to_planning(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Revise plan")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "develop",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {
+            "verdict": "revise",
+            "summary": "Plan is too thin",
+            "recommendations": ["Identify the target file first"],
+        },
+    }
+
+    routed = guardrails_node(state)
+
+    assert routed["guarded_action"] == "plan"
+    assert "revision" in routed["guardrail_reason"]
+
+
+def test_guardrails_allow_development_after_ok_plan_review(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Approved plan")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "develop",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+    }
+
+    routed = guardrails_node(state)
+
+    assert routed["guarded_action"] == "develop"
+
+
+def test_codex_plan_review_disables_silence_watchdog(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    captured_requests: list[AgentRunRequest] = []
+
+    def fake_run_agent_command(*args) -> StreamedProcessResult:
+        captured_requests.append(args[2])
+        return StreamedProcessResult(
+            returncode=0,
+            stdout='{"verdict":"ok","summary":"ok","questions_for_user":[]}',
+            stderr="",
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Codex can reason silently")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review plan."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        review = run_codex_plan_review(
+            db,
+            item,
+            {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        )
+
+    assert review["verdict"] == "ok"
+    assert captured_requests[0].use_no_output_timeout is False
 
 
 def test_workflow_pauses_for_plan_questions(client: TestClient, tmp_path: Path, monkeypatch) -> None:

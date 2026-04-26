@@ -3,13 +3,10 @@ from __future__ import annotations
 import json
 import os
 import re
-import selectors
 import shlex
 import subprocess
-import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
@@ -20,6 +17,16 @@ from langgraph.types import Command, interrupt
 from sqlalchemy import delete, desc, select, update
 from sqlalchemy.orm import Session
 
+from app.agent_runners import (
+    AgentRunRequest,
+    WorkflowCancelled,
+    WorkflowError,
+    _agent_no_output_timeout,
+    _completion_message,
+)
+from app.agent_runners import (
+    run_agent_command as _run_agent_command,
+)
 from app.database import DATABASE_URL, SessionLocal, get_psycopg_database_url
 from app.models import (
     AgentRun,
@@ -50,26 +57,19 @@ from app.services import (
     validate_ready_for_implementation,
 )
 
-
-class WorkflowError(RuntimeError):
-    pass
-
-
-class WorkflowCancelled(RuntimeError):
-    pass
+__all__ = [
+    "AgentRunRequest",
+    "WorkflowCancelled",
+    "WorkflowError",
+    "_agent_no_output_timeout",
+    "_completion_message",
+]
 
 
 class WorkflowPermissionRequired(RuntimeError):
     def __init__(self, payload: dict[str, Any]):
         super().__init__(str(payload.get("message") or "Claude needs write permission"))
         self.payload = payload
-
-
-@dataclass(frozen=True)
-class StreamedProcessResult:
-    returncode: int
-    stdout: str
-    stderr: str
 
 
 GRAPH_NODES = {
@@ -108,6 +108,7 @@ CTO_ACTIONS = {
     "human_review",
     "block",
 }
+DEVELOPMENT_GATED_ACTIONS = {"develop", "collect_files", "review", "adjust", "human_review"}
 
 
 class WorkflowState(TypedDict, total=False):
@@ -181,6 +182,19 @@ def _env_enabled(name: str, default: bool = False) -> bool:
     return value.lower() in {"1", "true", "yes", "on"}
 
 
+def _claude_stream_json_enabled(phase_env: str) -> bool:
+    return _env_enabled(phase_env, _env_enabled("CLAUDE_STREAM_JSON", True))
+
+
+def _command_uses_claude_stream_json(command: list[str] | str) -> bool:
+    if isinstance(command, str):
+        return "--output-format" in command and "stream-json" in command
+    for index, part in enumerate(command[:-1]):
+        if part == "--output-format" and command[index + 1] == "stream-json":
+            return True
+    return False
+
+
 def _command_from_env(name: str) -> list[str] | None:
     value = os.getenv(name)
     if not value or not value.strip():
@@ -207,6 +221,7 @@ def _claude_command(
     default_model: str,
     default_effort: str,
     permission_mode: str | None = None,
+    stream_env: str | None = None,
 ) -> list[str]:
     override = _command_from_env(command_env)
     if override is not None:
@@ -222,6 +237,8 @@ def _claude_command(
     ]
     if permission_mode:
         command.extend(["--permission-mode", permission_mode])
+    if stream_env and _claude_stream_json_enabled(stream_env):
+        command.extend(["--output-format", "stream-json", "--verbose", "--include-hook-events"])
     command.append(prompt)
     return command
 
@@ -266,6 +283,7 @@ def _cto_command(prompt: str) -> list[str]:
         effort_env="CTO_EFFORT",
         default_model=os.getenv("CLAUDE_PLANNING_MODEL", "opus"),
         default_effort="high",
+        stream_env="CTO_STREAM_JSON",
     )
 
 
@@ -278,6 +296,7 @@ def _claude_plan_command(prompt: str) -> list[str]:
         default_model="opus",
         default_effort="xhigh",
         permission_mode="plan",
+        stream_env="CLAUDE_PLAN_STREAM_JSON",
     )
 
 
@@ -289,6 +308,7 @@ def _claude_build_command(prompt: str, worktree_path: str | Path | None = None) 
         effort_env="CLAUDE_BUILD_EFFORT",
         default_model="opus",
         default_effort="high",
+        stream_env="CLAUDE_BUILD_STREAM_JSON",
     )
     if _command_from_env("CLAUDE_BUILD_COMMAND") is not None:
         return command
@@ -394,187 +414,6 @@ def _run_shell(command: str, cwd: str | Path, *, timeout: int | None = None) -> 
         )
     except subprocess.TimeoutExpired as exc:
         raise WorkflowError(f"Command timed out after {timeout} seconds: {command}") from exc
-
-
-def _format_command(command: list[str] | str) -> str:
-    if isinstance(command, str):
-        return _truncate(command, 1000) or command
-    parts = [shlex.quote(_truncate(part, 160) or part) for part in command]
-    return _truncate(" ".join(parts), 1000) or " ".join(parts)
-
-
-def _completion_message(node_id: str, node_label: str, returncode: int) -> str:
-    if returncode != 0:
-        return f"{node_label} failed with exit code {returncode}"
-    success_messages = {
-        "claude_plan": "Plan ready",
-        "codex_plan_review": "Plan reviewed",
-        "claude_development": "Implementation complete",
-        "agent_review": "Review complete",
-    }
-    return success_messages.get(node_id, f"{node_label} complete")
-
-
-def _raise_if_run_cancelled(db: Session, agent_run_id: int | None) -> None:
-    if agent_run_id is None:
-        return
-    run = db.get(AgentRun, agent_run_id)
-    if run is None:
-        return
-    db.refresh(run)
-    if run.status == AgentRunStatus.CANCELLED:
-        raise WorkflowCancelled(f"Agent run #{agent_run_id} was cancelled")
-
-
-def _run_streamed_process(
-    db: Session,
-    work_item: WorkItem,
-    *,
-    node_id: str,
-    command: list[str] | str,
-    cwd: str | Path,
-    agent_run_id: int | None,
-    timeout: int | None,
-    shell: bool = False,
-) -> StreamedProcessResult:
-    node_label = GRAPH_NODES[node_id]
-    command_text = _format_command(command)
-    create_graph_event(
-        db,
-        work_item.id,
-        node_id,
-        node_label,
-        "running",
-        f"Running `{command_text}`",
-        agent_run_id=agent_run_id,
-        payload_json={"command": command_text, "cwd": str(cwd)},
-    )
-
-    try:
-        process = subprocess.Popen(
-            command,
-            cwd=str(cwd),
-            shell=shell,
-            text=True,
-            bufsize=1,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
-    except FileNotFoundError as exc:
-        create_graph_event(
-            db,
-            work_item.id,
-            node_id,
-            node_label,
-            "error",
-            f"Command not found: {command[0] if isinstance(command, list) else command}",
-            severity=EventSeverity.ERROR,
-            agent_run_id=agent_run_id,
-        )
-        raise WorkflowError(
-            f"Command not found: {command[0] if isinstance(command, list) else command}"
-        ) from exc
-
-    if agent_run_id is not None:
-        run = db.get(AgentRun, agent_run_id)
-        if run is not None:
-            run.process_pid = process.pid
-            db.commit()
-
-    selector = selectors.DefaultSelector()
-    stdout_parts: list[str] = []
-    stderr_parts: list[str] = []
-    pending_chunks: list[tuple[str, str]] = []
-    started = time.monotonic()
-    last_flush = started
-
-    if process.stdout is not None:
-        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
-    if process.stderr is not None:
-        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
-
-    def flush_output(force: bool = False) -> None:
-        nonlocal last_flush
-        if not pending_chunks:
-            return
-        combined = "".join(chunk for _, chunk in pending_chunks)
-        elapsed = time.monotonic() - last_flush
-        if not force and len(combined) < 4096 and elapsed < 0.75:
-            return
-        streams = sorted({stream for stream, _ in pending_chunks})
-        create_graph_event(
-            db,
-            work_item.id,
-            node_id,
-            node_label,
-            "output",
-            combined[-1200:].strip() or f"{node_label} emitted output",
-            agent_run_id=agent_run_id,
-            payload_json={"chunk": combined, "streams": streams},
-            current_agent_status=f"{node_label} · streaming output",
-        )
-        pending_chunks.clear()
-        last_flush = time.monotonic()
-
-    try:
-        while selector.get_map():
-            if timeout is not None and time.monotonic() - started > timeout:
-                process.kill()
-                raise WorkflowError(f"Command timed out after {timeout} seconds: {command_text}")
-            for key, _ in selector.select(timeout=0.25):
-                stream_name = key.data
-                line = key.fileobj.readline()
-                if line == "":
-                    selector.unregister(key.fileobj)
-                    continue
-                if stream_name == "stdout":
-                    stdout_parts.append(line)
-                else:
-                    stderr_parts.append(line)
-                pending_chunks.append((stream_name, line))
-                flush_output()
-        returncode = process.wait(timeout=1)
-        flush_output(force=True)
-        _raise_if_run_cancelled(db, agent_run_id)
-    except Exception as exc:
-        flush_output(force=True)
-        if process.poll() is None:
-            process.kill()
-            process.wait(timeout=5)
-        create_graph_event(
-            db,
-            work_item.id,
-            node_id,
-            node_label,
-            "error",
-            f"{node_label} failed: {exc}",
-            severity=EventSeverity.ERROR,
-            agent_run_id=agent_run_id,
-            payload_json={"command": command_text},
-        )
-        raise
-    finally:
-        selector.close()
-
-    elapsed_ms = int((time.monotonic() - started) * 1000)
-    status = "success" if returncode == 0 else "error"
-    create_graph_event(
-        db,
-        work_item.id,
-        node_id,
-        node_label,
-        status,
-        _completion_message(node_id, node_label, returncode),
-        severity=EventSeverity.SUCCESS if returncode == 0 else EventSeverity.ERROR,
-        agent_run_id=agent_run_id,
-        payload_json={"exit_code": returncode, "elapsed_ms": elapsed_ms, "command": command_text},
-    )
-    return StreamedProcessResult(
-        returncode=returncode,
-        stdout="".join(stdout_parts),
-        stderr="".join(stderr_parts),
-    )
 
 
 def _run_git(repo_path: str | Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -705,7 +544,13 @@ Use the following Everything Claude Code plan command instructions as planning g
     return f"{slash_command}\n\n{base_prompt}\n\n{override}"
 
 
-def _build_claude_plan_prompt(db: Session, work_item: WorkItem, *, fallback: bool = False) -> str:
+def _build_claude_plan_prompt(
+    db: Session,
+    work_item: WorkItem,
+    *,
+    fallback: bool = False,
+    prior_plan_review: dict[str, Any] | None = None,
+) -> str:
     project = work_item.project
     base_prompt = f"""
 You are Claude Code planning a ticket from a local agentic project board.
@@ -731,6 +576,9 @@ Ticket Comments:
 
 Prior Codex Findings:
 {_open_findings_for_prompt(db, work_item.id)}
+
+Prior Codex Plan Review:
+{json.dumps(prior_plan_review or {}, indent=2)}
 
 Return ONLY JSON if possible:
 {{
@@ -802,6 +650,47 @@ def _normal_plan_review(raw: dict[str, Any] | None) -> dict[str, Any]:
         "risks": _as_string_list(raw.get("risks")),
         "recommendations": _as_string_list(raw.get("recommendations")),
     }
+
+
+def _plan_has_questions(plan: dict[str, Any] | None) -> bool:
+    return bool(_as_string_list((plan or {}).get("questions_for_user")))
+
+
+def _plan_is_actionable(plan: dict[str, Any] | None) -> bool:
+    return bool(_as_string_list((plan or {}).get("steps")))
+
+
+def _plan_review_allows_development(review: dict[str, Any] | None) -> bool:
+    return bool(review) and review.get("verdict") == "ok"
+
+
+def _plan_review_needs_user(review: dict[str, Any] | None) -> bool:
+    verdict = (review or {}).get("verdict")
+    return verdict in {"needs_user", "unsafe"} or bool(
+        _as_string_list((review or {}).get("questions_for_user"))
+    )
+
+
+def _development_gate_override(state: WorkflowState) -> tuple[str, str] | None:
+    plan = state.get("plan") or {}
+    review = state.get("plan_review") or {}
+    if not plan:
+        return "plan", "Guardrail requires a plan before downstream work."
+    if not _plan_is_actionable(plan):
+        if _plan_has_questions(plan) or state.get("questions_pending"):
+            return "ask_user", "Guardrail requires answers before the plan can become actionable."
+        return "plan", "Guardrail requires an actionable plan before downstream work."
+    if not review:
+        return "plan_review", "Guardrail requires plan review before implementation."
+    if not _plan_review_allows_development(review):
+        if _plan_review_needs_user(review):
+            return "ask_user", "Guardrail requires user input before implementation."
+        if review.get("verdict") == "revise":
+            return "plan", "Guardrail requires plan revision before implementation."
+        return "plan_review", "Guardrail requires an approved plan review before implementation."
+    if state.get("questions_pending"):
+        return "ask_user", "Guardrail requires pending questions to be answered before implementation."
+    return None
 
 
 def _build_claude_prompt(
@@ -916,8 +805,12 @@ def _normal_decision_type(value: str | None) -> DecisionType:
         return DecisionType.ASSUMPTION
 
 
-def run_claude_plan(db: Session, work_item: WorkItem) -> dict[str, Any]:
-    prompt = _build_claude_plan_prompt(db, work_item)
+def run_claude_plan(
+    db: Session,
+    work_item: WorkItem,
+    prior_plan_review: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    prompt = _build_claude_plan_prompt(db, work_item, prior_plan_review=prior_plan_review)
     run = _create_run(db, work_item.id, AgentType.CLAUDE, {"prompt": prompt, "phase": "plan"})
     create_graph_event(
         db,
@@ -968,7 +861,18 @@ def run_claude_plan(db: Session, work_item: WorkItem) -> dict[str, Any]:
 
     attempts: list[dict[str, Any]] = []
     output_json: dict[str, Any] | None = None
-    for attempt_name, attempt_prompt in [("slash", prompt), ("fallback", _build_claude_plan_prompt(db, work_item, fallback=True))]:
+    for attempt_name, attempt_prompt in [
+        ("slash", prompt),
+        (
+            "fallback",
+            _build_claude_plan_prompt(
+                db,
+                work_item,
+                fallback=True,
+                prior_plan_review=prior_plan_review,
+            ),
+        ),
+    ]:
         if attempt_name == "fallback" and (
             not _env_enabled("USE_ECC_PLAN_COMMAND", True)
             or attempts[-1].get("parsed")
@@ -991,24 +895,30 @@ def run_claude_plan(db: Session, work_item: WorkItem) -> dict[str, Any]:
             )
         command = _claude_plan_command(attempt_prompt)
         try:
-            result = _run_streamed_process(
+            result = _run_agent_command(
                 db,
                 work_item,
-                node_id="claude_plan",
-                command=command,
-                cwd=work_item.worktree_path or ".",
-                agent_run_id=run.id,
-                timeout=_agent_timeout(),
+                AgentRunRequest(
+                    node_id="claude_plan",
+                    node_label=GRAPH_NODES["claude_plan"],
+                    command=command,
+                    cwd=work_item.worktree_path or ".",
+                    agent_run_id=run.id,
+                    timeout=_agent_timeout(),
+                    parse_claude_stream=_command_uses_claude_stream_json(command),
+                ),
             )
         except WorkflowError as exc:
             _fail_run(db, run, str(exc), {"attempts": attempts})
             raise
-        parsed = _extract_json_object(result.stdout or "")
+        parse_text = result.structured_output or result.stdout or ""
+        parsed = _extract_json_object(parse_text)
         attempt = {
             "attempt": attempt_name,
             "command": command[:-1],
             "stdout": _truncate(result.stdout),
             "stderr": _truncate(result.stderr),
+            "structured_output": _truncate(result.structured_output),
             "returncode": result.returncode,
             "parsed": parsed,
         }
@@ -1020,9 +930,15 @@ def run_claude_plan(db: Session, work_item: WorkItem) -> dict[str, Any]:
         raise WorkflowError("Claude planning did not run")
     if result.returncode != 0:
         _fail_run(db, run, "Claude planning failed", output_json)
-        raise WorkflowError((result.stderr or result.stdout or "Claude planning failed").strip())
+        raise WorkflowError((result.stderr or result.structured_output or result.stdout or "Claude planning failed").strip())
+    if output_json.get("parsed") is None:
+        _fail_run(db, run, "Claude planning did not return parseable JSON", output_json)
+        raise WorkflowError("Claude planning did not return parseable JSON")
     plan = _normal_plan(output_json.get("parsed"))
     output_json["normalized"] = plan
+    if not _plan_is_actionable(plan) and not _plan_has_questions(plan):
+        _fail_run(db, run, "Claude planning returned a non-actionable plan", output_json)
+        raise WorkflowError("Claude planning returned a non-actionable plan")
     _complete_run(db, run, output_json)
     return plan
 
@@ -1076,14 +992,18 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
 
     command = _codex_plan_review_command(prompt)
     try:
-        result = _run_streamed_process(
+        result = _run_agent_command(
             db,
             work_item,
-            node_id="codex_plan_review",
-            command=command,
-            cwd=work_item.worktree_path or ".",
-            agent_run_id=run.id,
-            timeout=_agent_timeout(),
+            AgentRunRequest(
+                node_id="codex_plan_review",
+                node_label=GRAPH_NODES["codex_plan_review"],
+                command=command,
+                cwd=work_item.worktree_path or ".",
+                agent_run_id=run.id,
+                timeout=_agent_timeout(),
+                use_no_output_timeout=False,
+            ),
         )
     except WorkflowError as exc:
         _fail_run(db, run, str(exc))
@@ -1228,14 +1148,18 @@ def run_claude(
 
     command = _claude_build_command(prompt, worktree_path=work_item.worktree_path)
     try:
-        result = _run_streamed_process(
+        result = _run_agent_command(
             db,
             work_item,
-            node_id="claude_development",
-            command=command,
-            cwd=work_item.worktree_path or ".",
-            agent_run_id=run.id,
-            timeout=_agent_timeout(),
+            AgentRunRequest(
+                node_id="claude_development",
+                node_label=GRAPH_NODES["claude_development"],
+                command=command,
+                cwd=work_item.worktree_path or ".",
+                agent_run_id=run.id,
+                timeout=_agent_timeout(),
+                parse_claude_stream=_command_uses_claude_stream_json(command),
+            ),
         )
     except WorkflowError as exc:
         _fail_run(db, run, str(exc))
@@ -1253,9 +1177,13 @@ def run_claude(
         "command": command[:-1],
         "stdout": _truncate(result.stdout),
         "stderr": _truncate(result.stderr),
-        "parsed": _extract_json_object(result.stdout or ""),
+        "structured_output": _truncate(result.structured_output),
+        "parsed": _extract_json_object(result.structured_output or result.stdout or ""),
     }
-    permission_blocked = _detect_permission_blocked_output(result.stdout or "", result.stderr or "")
+    permission_blocked = _detect_permission_blocked_output(
+        "\n".join(part for part in [result.structured_output, result.stdout] if part),
+        result.stderr or "",
+    )
     if permission_blocked:
         _fail_run(db, run, "Claude needs write permission", output_json)
         create_event(
@@ -1280,7 +1208,7 @@ def run_claude(
             agent_run_id=run.id,
             current_agent_status="Claude failed",
         )
-        raise WorkflowError((result.stderr or result.stdout or "Claude command failed").strip())
+        raise WorkflowError((result.stderr or result.structured_output or result.stdout or "Claude command failed").strip())
 
     _complete_run(db, run, output_json)
     parsed = output_json.get("parsed") or {}
@@ -1531,14 +1459,18 @@ def run_codex_review(db: Session, work_item: WorkItem) -> dict[str, Any]:
     else:
         command = _codex_review_command(prompt)
         try:
-            result = _run_streamed_process(
+            result = _run_agent_command(
                 db,
                 work_item,
-                node_id="agent_review",
-                command=command,
-                cwd=work_item.worktree_path or ".",
-                agent_run_id=run.id,
-                timeout=_agent_timeout(),
+                AgentRunRequest(
+                    node_id="agent_review",
+                    node_label=GRAPH_NODES["agent_review"],
+                    command=command,
+                    cwd=work_item.worktree_path or ".",
+                    agent_run_id=run.id,
+                    timeout=_agent_timeout(),
+                    use_no_output_timeout=False,
+                ),
             )
         except WorkflowError as exc:
             _fail_run(db, run, str(exc))
@@ -1823,7 +1755,10 @@ def _state_summary(state: WorkflowState) -> dict[str, Any]:
     return {
         "worktree_ready": bool(state.get("worktree_ready")),
         "has_plan": bool(state.get("plan")),
+        "plan_is_actionable": _plan_is_actionable(state.get("plan")),
         "has_plan_review": bool(state.get("plan_review")),
+        "plan_review_verdict": (state.get("plan_review") or {}).get("verdict"),
+        "plan_review_allows_development": _plan_review_allows_development(state.get("plan_review")),
         "questions_pending": bool(state.get("questions_pending")),
         "developed": bool(state.get("developed")),
         "files_collected": bool(state.get("files_collected")),
@@ -1871,9 +1806,15 @@ def _fake_cto_decision(work_item: WorkItem, state: WorkflowState) -> dict[str, A
     elif not state.get("plan"):
         action = "plan"
         rationale = "Ask Claude to plan before changing files."
+    elif not _plan_is_actionable(state.get("plan")):
+        action = "ask_user" if _plan_has_questions(state.get("plan")) else "plan"
+        rationale = "Require an actionable plan before downstream work."
     elif not state.get("plan_review"):
         action = "plan_review"
         rationale = "Have Codex review the plan before implementation."
+    elif not _plan_review_allows_development(state.get("plan_review")):
+        action = "ask_user" if _plan_review_needs_user(state.get("plan_review")) else "plan"
+        rationale = "Require Codex plan review approval before implementation."
     elif state.get("questions_pending"):
         action = "ask_user"
         rationale = "The plan or plan review contains user questions."
@@ -1917,6 +1858,8 @@ Return ONLY JSON with this shape:
 Non-negotiable guardrails that the backend also enforces:
 - Never mark a ticket Done. Only the human can approve Done.
 - Never develop without an approved execution brief and isolated worktree.
+- Never develop without an actionable plan and a Codex plan review verdict of `ok`.
+- Treat Codex plan review verdict `revise` as a required replan, not as implementation approval.
 - Ask the user questions before implementation if required information is missing.
 - Respect max review rounds.
 - Prefer the smallest safe next action.
@@ -1992,14 +1935,18 @@ def run_cto_decision(db: Session, work_item: WorkItem, state: WorkflowState) -> 
     run = _create_run(db, work_item.id, AgentType.SYSTEM, {"prompt": prompt, "phase": "cto_decision"})
     command = _cto_command(prompt)
     try:
-        result = _run_streamed_process(
+        result = _run_agent_command(
             db,
             work_item,
-            node_id="cto_decision",
-            command=command,
-            cwd=work_item.worktree_path or work_item.project.repo_path or ".",
-            agent_run_id=run.id,
-            timeout=_agent_timeout(),
+            AgentRunRequest(
+                node_id="cto_decision",
+                node_label=GRAPH_NODES["cto_decision"],
+                command=command,
+                cwd=work_item.worktree_path or work_item.project.repo_path or ".",
+                agent_run_id=run.id,
+                timeout=_agent_timeout(),
+                parse_claude_stream=_command_uses_claude_stream_json(command),
+            ),
         )
     except WorkflowError as exc:
         _fail_run(db, run, str(exc))
@@ -2008,13 +1955,14 @@ def run_cto_decision(db: Session, work_item: WorkItem, state: WorkflowState) -> 
         "command": command[:-1],
         "stdout": _truncate(result.stdout),
         "stderr": _truncate(result.stderr),
-        "parsed": _extract_json_object(result.stdout or ""),
+        "structured_output": _truncate(result.structured_output),
+        "parsed": _extract_json_object(result.structured_output or result.stdout or ""),
     }
     decision = _normal_cto_decision(output_json.get("parsed"), "block")
     output_json["normalized"] = decision
     if result.returncode != 0:
         _fail_run(db, run, "CTO decision command failed", output_json)
-        raise WorkflowError((result.stderr or result.stdout or "CTO decision command failed").strip())
+        raise WorkflowError((result.stderr or result.structured_output or result.stdout or "CTO decision command failed").strip())
     _complete_run(db, run, output_json)
     create_decision(
         db,
@@ -2062,15 +2010,28 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
         elif action != "prepare_worktree" and not state.get("worktree_ready") and not work_item.worktree_path:
             action = "prepare_worktree"
             reason = "Guardrail requires an isolated worktree before agent work."
-        elif action in {"plan_review", "develop", "collect_files", "review", "adjust", "human_review"} and not state.get("plan"):
-            action = "plan"
-            reason = "Guardrail requires a plan before downstream work."
-        elif action in {"develop", "collect_files", "review", "adjust", "human_review"} and not state.get("plan_review"):
-            action = "plan_review"
-            reason = "Guardrail requires plan review before implementation."
+        elif action == "plan_review":
+            if not state.get("plan"):
+                action = "plan"
+                reason = "Guardrail requires a plan before plan review."
+            elif not _plan_is_actionable(state.get("plan")):
+                if _plan_has_questions(state.get("plan")) or state.get("questions_pending"):
+                    action = "ask_user"
+                    reason = "Guardrail requires answers before the plan can be reviewed."
+                else:
+                    action = "plan"
+                    reason = "Guardrail requires an actionable plan before plan review."
+        elif action in DEVELOPMENT_GATED_ACTIONS:
+            override = _development_gate_override(state)
+            if override is not None:
+                action, reason = override
         elif action == "ask_user" and not state.get("questions_pending"):
-            action = "develop"
-            reason = "Guardrail found no pending questions, so development can continue."
+            override = _development_gate_override(state)
+            if override is not None:
+                action, reason = override
+            else:
+                action = "develop"
+                reason = "Guardrail found no pending questions, so development can continue."
         elif action in {"collect_files", "review"} and not state.get("developed"):
             action = "develop"
             reason = "Guardrail requires implementation before files or review."
@@ -2169,9 +2130,9 @@ def plan_node(state: WorkflowState) -> WorkflowState:
         work_item = db.get(WorkItem, state["work_item_id"])
         if work_item is None:
             return {**state, "blocked": True, "block_reason": "Work item not found"}
-        plan = run_claude_plan(db, work_item)
+        plan = run_claude_plan(db, work_item, state.get("plan_review"))
         questions_pending = bool(plan.get("questions_for_user"))
-        return {**state, "plan": plan, "questions_pending": questions_pending}
+        return {**state, "plan": plan, "plan_review": {}, "questions_pending": questions_pending}
 
 
 def plan_review_node(state: WorkflowState) -> WorkflowState:

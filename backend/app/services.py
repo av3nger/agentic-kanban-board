@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -435,19 +436,44 @@ def _has_active_agent_run(db: Session, work_item_id: int) -> bool:
 def _terminate_process(process_pid: int | None) -> bool:
     if process_pid is None:
         return False
-    try:
-        os.killpg(process_pid, signal.SIGTERM)
-        return True
-    except ProcessLookupError:
-        return False
-    except OSError:
+
+    terminated = False
+
+    def process_exists() -> bool:
         try:
-            os.kill(process_pid, signal.SIGTERM)
+            os.kill(process_pid, 0)
             return True
         except ProcessLookupError:
             return False
         except OSError:
+            return True
+
+    def send_signal(sig: signal.Signals) -> bool:
+        try:
+            os.killpg(process_pid, sig)
+            return True
+        except ProcessLookupError:
             return False
+        except OSError:
+            try:
+                os.kill(process_pid, sig)
+                return True
+            except ProcessLookupError:
+                return False
+            except OSError:
+                return False
+
+    terminated = send_signal(signal.SIGTERM)
+    if not terminated:
+        return False
+
+    deadline = time.monotonic() + 0.5
+    while process_exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    if process_exists():
+        send_signal(signal.SIGKILL)
+    return True
 
 
 def cancel_agent_run(db: Session, run: AgentRun, reason: str = "Cancelled by operator") -> AgentRun:
