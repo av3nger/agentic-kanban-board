@@ -62,30 +62,34 @@ Default model policy:
 
 ```bash
 CTO_MODEL="opus"
-CTO_EFFORT="max"
+CTO_EFFORT="high"
 CLAUDE_PLANNING_MODEL="opus"
-CLAUDE_PLANNING_EFFORT="max"
+CLAUDE_PLANNING_EFFORT="xhigh"
 CODEX_PLANNING_MODEL="gpt-5.5"
-CODEX_PLANNING_EFFORT="max"
+CODEX_PLANNING_EFFORT="high"
 
 USE_ECC_PLAN_COMMAND=1
 CLAUDE_PLAN_SLASH_COMMAND="/everything-claude-code:plan"
 
 CLAUDE_BUILD_MODEL="opus"
-CLAUDE_BUILD_EFFORT="xhigh"
+CLAUDE_BUILD_EFFORT="high"
+CLAUDE_BUILD_AGENT="kanban-builder"
+CLAUDE_BUILD_PERMISSION_MODE="acceptEdits"
 CODEX_BUILD_MODEL="gpt-5.5"
 CODEX_BUILD_EFFORT="high"
 ```
 
-The CTO and planning agents run at max effort. Claude planning uses the ECC plan slash command by default, then retries with the local command text embedded if the slash command does not produce structured JSON. Build/review agents use the latest model aliases at one-lower-than-maximum effort.
+The CTO and build agents run at high effort. Claude planning runs at xhigh effort and uses the ECC plan slash command by default, then retries with the local command text embedded if the slash command does not produce structured JSON. Codex planning/review uses high effort.
+
+Claude implementation runs through the managed `kanban-builder` agent with `acceptEdits` scoped to the generated isolated worktree. Project Settings must explicitly enable write access for isolated worktrees before implementation can run.
 
 Override full commands if your local CLI needs exact model IDs:
 
 ```bash
-CTO_COMMAND="claude -p --model opus --effort max"
-CLAUDE_PLAN_COMMAND="claude -p --model opus --effort max --permission-mode plan"
-CODEX_PLAN_REVIEW_COMMAND='codex exec --model gpt-5.5 -c model_reasoning_effort="max" --sandbox read-only'
-CLAUDE_BUILD_COMMAND="claude -p --model opus --effort xhigh"
+CTO_COMMAND="claude -p --model opus --effort high"
+CLAUDE_PLAN_COMMAND="claude -p --model opus --effort xhigh --permission-mode plan"
+CODEX_PLAN_REVIEW_COMMAND='codex exec --model gpt-5.5 -c model_reasoning_effort="high" --sandbox read-only'
+CLAUDE_BUILD_COMMAND="claude -p --model opus --effort high --permission-mode acceptEdits"
 CODEX_REVIEW_COMMAND='codex exec --model gpt-5.5 -c model_reasoning_effort="high" --sandbox read-only'
 ```
 

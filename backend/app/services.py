@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import signal
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -26,8 +28,10 @@ from app.models import (
     WorkflowInterruptStatus,
     WorkItem,
     WorkItemStatus,
+    utcnow,
 )
 from app.schemas import (
+    BlockingFindingPreviewRead,
     DirectoryEntryRead,
     DirectoryListingRead,
     PendingHumanInputRead,
@@ -115,6 +119,19 @@ def work_item_to_read(db: Session, work_item: WorkItem) -> WorkItemRead:
             ReviewFinding.blocking.is_(True),
         ),
     )
+    read.open_blocking_finding_preview = [
+        BlockingFindingPreviewRead.model_validate(finding)
+        for finding in db.scalars(
+            select(ReviewFinding)
+            .where(
+                ReviewFinding.work_item_id == work_item.id,
+                ReviewFinding.status == FindingStatus.OPEN,
+                ReviewFinding.blocking.is_(True),
+            )
+            .order_by(ReviewFinding.created_at.desc(), ReviewFinding.id.desc())
+            .limit(3)
+        ).all()
+    ]
     read.blocking_decision_count = _count(
         db,
         select(func.count(AgentDecision.id)).where(
@@ -123,6 +140,7 @@ def work_item_to_read(db: Session, work_item: WorkItem) -> WorkItemRead:
         ),
     )
     read.pending_human_input = pending_human_input_for_work_item(db, work_item.id)
+    read.can_resume_workflow = can_resume_workflow(db, work_item, read.pending_human_input is not None)
     return read
 
 
@@ -397,6 +415,165 @@ def assert_no_active_agent_run(db: Session, work_item_id: int) -> None:
     )
     if active:
         raise HTTPException(status.HTTP_409_CONFLICT, "An agent run is already active for this ticket")
+
+
+def _active_agent_runs(db: Session, work_item_id: int) -> list[AgentRun]:
+    return list(
+        db.scalars(
+            select(AgentRun).where(
+                AgentRun.work_item_id == work_item_id,
+                AgentRun.status.in_([AgentRunStatus.QUEUED, AgentRunStatus.RUNNING]),
+            )
+        ).all()
+    )
+
+
+def _has_active_agent_run(db: Session, work_item_id: int) -> bool:
+    return bool(_active_agent_runs(db, work_item_id))
+
+
+def _terminate_process(process_pid: int | None) -> bool:
+    if process_pid is None:
+        return False
+    try:
+        os.killpg(process_pid, signal.SIGTERM)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        try:
+            os.kill(process_pid, signal.SIGTERM)
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return False
+
+
+def cancel_agent_run(db: Session, run: AgentRun, reason: str = "Cancelled by operator") -> AgentRun:
+    if run.status in {AgentRunStatus.COMPLETED, AgentRunStatus.FAILED, AgentRunStatus.CANCELLED}:
+        return run
+    run.status = AgentRunStatus.CANCELLED
+    run.completed_at = utcnow()
+    if not run.error_text:
+        run.error_text = reason
+    db.commit()
+    db.refresh(run)
+    process_terminated = _terminate_process(run.process_pid)
+    create_event(
+        db,
+        run.work_item_id,
+        "cancelled",
+        f"Cancelled {run.agent_type.value} run #{run.id}",
+        severity=EventSeverity.WARNING,
+        agent_run_id=run.id,
+        payload_json={"process_pid": run.process_pid, "process_terminated": process_terminated},
+    )
+    return run
+
+
+def can_resume_workflow(
+    db: Session, work_item: WorkItem, has_pending_human_input: bool | None = None
+) -> bool:
+    if work_item.status == WorkItemStatus.DONE:
+        return False
+    if work_item.status not in {WorkItemStatus.BACKLOG, WorkItemStatus.BLOCKED}:
+        return False
+    if not work_item.workflow_thread_id:
+        return False
+    if has_pending_human_input is None:
+        has_pending_human_input = get_pending_workflow_interrupt(db, work_item.id) is not None
+    if has_pending_human_input:
+        return False
+    return not _has_active_agent_run(db, work_item.id)
+
+
+def validate_resume_ready(db: Session, work_item: WorkItem) -> None:
+    validate_ready_for_implementation(work_item)
+    if not work_item.workflow_thread_id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No workflow checkpoint exists for this ticket")
+    if get_pending_workflow_interrupt(db, work_item.id) is not None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Answer pending questions before resuming workflow")
+    assert_no_active_agent_run(db, work_item.id)
+    if work_item.status == WorkItemStatus.DONE:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Done tickets cannot be resumed")
+
+
+def pause_agentic_work(db: Session, work_item: WorkItem) -> WorkItem:
+    for run in _active_agent_runs(db, work_item.id):
+        cancel_agent_run(db, run, "Paused by moving ticket to Backlog")
+    work_item.status = WorkItemStatus.BACKLOG
+    work_item.current_agent_status = "Paused · resume available" if work_item.workflow_thread_id else None
+    db.commit()
+    db.refresh(work_item)
+    create_event(
+        db,
+        work_item.id,
+        "workflow_paused",
+        "Workflow paused; resume available" if work_item.workflow_thread_id else "Moved to backlog",
+        severity=EventSeverity.WARNING if work_item.workflow_thread_id else EventSeverity.INFO,
+        current_agent_status=work_item.current_agent_status,
+    )
+    return work_item
+
+
+def mark_cancelled_workflow_resumable(db: Session, work_item: WorkItem) -> WorkItem:
+    if work_item.status == WorkItemStatus.DONE or _has_active_agent_run(db, work_item.id):
+        return work_item
+    if work_item.workflow_thread_id:
+        work_item.status = WorkItemStatus.BLOCKED
+        work_item.current_agent_status = "Cancelled · resume available"
+    else:
+        work_item.status = WorkItemStatus.BLOCKED
+        work_item.current_agent_status = "Cancelled · start required"
+    db.commit()
+    db.refresh(work_item)
+    create_event(
+        db,
+        work_item.id,
+        "workflow_cancelled",
+        work_item.current_agent_status or "Workflow cancelled",
+        severity=EventSeverity.WARNING,
+        current_agent_status=work_item.current_agent_status,
+    )
+    return work_item
+
+
+def recover_interrupted_workflows(db: Session) -> None:
+    active_runs = list(
+        db.scalars(
+            select(AgentRun).where(AgentRun.status.in_([AgentRunStatus.QUEUED, AgentRunStatus.RUNNING]))
+        ).all()
+    )
+    affected_work_item_ids = {run.work_item_id for run in active_runs}
+    for run in active_runs:
+        run.status = AgentRunStatus.CANCELLED
+        run.completed_at = utcnow()
+        if not run.error_text:
+            run.error_text = "Interrupted by server restart"
+        _terminate_process(run.process_pid)
+    db.commit()
+
+    for work_item_id in affected_work_item_ids:
+        work_item = db.get(WorkItem, work_item_id)
+        if work_item is None or work_item.status == WorkItemStatus.DONE:
+            continue
+        if get_pending_workflow_interrupt(db, work_item_id) is not None:
+            work_item.status = WorkItemStatus.BLOCKED
+            work_item.current_agent_status = "Development · waiting for your answer"
+            db.commit()
+            continue
+        work_item.status = WorkItemStatus.BLOCKED
+        work_item.current_agent_status = "Interrupted · resume available"
+        db.commit()
+        create_event(
+            db,
+            work_item_id,
+            "workflow_interrupted",
+            "Workflow was interrupted by server restart; resume is available",
+            severity=EventSeverity.WARNING,
+            current_agent_status="Interrupted · resume available",
+        )
 
 
 def reset_agentic_work(db: Session, work_item: WorkItem) -> WorkItem:

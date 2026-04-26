@@ -31,6 +31,8 @@ export interface Project {
   description: string | null
   repo_path: string | null
   base_branch: string | null
+  agent_write_access_enabled: boolean
+  agent_write_access_approved_at: string | null
   created_at: string
   updated_at: string
 }
@@ -62,7 +64,17 @@ export interface WorkItem {
   review_finding_count: number
   blocking_decision_count: number
   open_blocking_finding_count: number
+  open_blocking_finding_preview: BlockingFindingPreview[]
+  can_resume_workflow: boolean
   pending_human_input: PendingHumanInput | null
+}
+
+export interface BlockingFindingPreview {
+  id: number
+  title: string
+  severity: FindingSeverity
+  file_path: string | null
+  suggested_fix: string | null
 }
 
 export interface PendingHumanInput {
@@ -112,6 +124,7 @@ export interface AgentRun {
   input_json: Record<string, unknown> | null
   output_json: Record<string, unknown> | null
   error_text: string | null
+  process_pid: number | null
   started_at: string | null
   completed_at: string | null
   created_at: string
@@ -217,6 +230,10 @@ export const api = {
     request<{ work_item: WorkItem; message: string }>(`/work-items/${workItemId}/start-implementation`, {
       method: 'POST',
     }),
+  resumeWorkflow: (workItemId: number) =>
+    request<{ work_item: WorkItem; message: string }>(`/work-items/${workItemId}/resume-workflow`, {
+      method: 'POST',
+    }),
   approveDone: (workItemId: number, comment?: string) =>
     request<WorkItem>(`/work-items/${workItemId}/approve-done`, {
       method: 'POST',
@@ -232,6 +249,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ answer }),
     }),
+  grantPermissions: (workItemId: number) =>
+    request<WorkItem>(`/work-items/${workItemId}/grant-permissions`, { method: 'POST' }),
   resetAgenticWork: (workItemId: number) =>
     request<WorkItem>(`/work-items/${workItemId}/reset-agentic-work`, { method: 'POST' }),
 

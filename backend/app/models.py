@@ -112,6 +112,8 @@ class Project(Base, TimestampMixin):
     description: Mapped[str | None] = mapped_column(Text)
     repo_path: Mapped[str | None] = mapped_column(Text)
     base_branch: Mapped[str | None] = mapped_column(String(240))
+    agent_write_access_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    agent_write_access_approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     work_items: Mapped[list[WorkItem]] = relationship(
         back_populates="project", cascade="all, delete-orphan"
@@ -190,6 +192,7 @@ class AgentRun(Base, TimestampMixin):
     input_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     output_json: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     error_text: Mapped[str | None] = mapped_column(Text)
+    process_pid: Mapped[int | None] = mapped_column(Integer)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

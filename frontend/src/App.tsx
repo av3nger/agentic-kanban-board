@@ -630,7 +630,7 @@ function ProjectSettings({ projectId, onSaved }: { projectId: number; onSaved: (
               <Input id="project-repo-path" value={form.repo_path ?? ''} readOnly placeholder="Select a local repository directory" />
               <DirectoryPicker
                 value={form.repo_path ?? null}
-                onChange={(path) => setForm((current) => ({ ...current, repo_path: path, base_branch: null }))}
+                onChange={(path) => setForm((current) => ({ ...current, repo_path: path, base_branch: null, agent_write_access_enabled: false }))}
               />
             </div>
             <p className="field-hint">Browse to the local git repository root. Save settings before loading branches from a newly selected path.</p>
@@ -656,6 +656,26 @@ function ProjectSettings({ projectId, onSaved }: { projectId: number; onSaved: (
             </div>
             {repoPathChanged && <p className="field-hint">Save settings to load branches from the new repo path.</p>}
             {branchesQuery.error && <p className="error-text">{branchesQuery.error.message}</p>}
+          </div>
+        </div>
+
+        <div className="settings-section permission-settings">
+          <div className="settings-field settings-field--wide">
+            <label className="settings-check">
+              <input
+                type="checkbox"
+                checked={Boolean(form.agent_write_access_enabled)}
+                onChange={(event) => setField('agent_write_access_enabled', event.target.checked)}
+              />
+              <span>
+                Allow Claude to edit isolated worktrees for this project
+                <small>Claude can write inside generated worktrees under ~/.agentic-project-board, not your main repository checkout.</small>
+              </span>
+            </label>
+            <p className="field-hint">
+              Required before implementation can run. Planning remains read-only/plan mode, and Codex review stays read-only.
+              {project.agent_write_access_approved_at ? ` Approved ${formatDate(project.agent_write_access_approved_at)}.` : ''}
+            </p>
           </div>
         </div>
 
@@ -761,7 +781,9 @@ function Board({
   const items = itemsQuery.data ?? []
   const moveMutation = useMutation({ mutationFn: ({ id, status }: { id: number; status: WorkItemStatus }) => api.moveWorkItem(id, status) })
   const startMutation = useMutation({ mutationFn: api.startImplementation })
+  const resumeMutation = useMutation({ mutationFn: api.resumeWorkflow })
   const answerQuestionsMutation = useMutation({ mutationFn: ({ id, answer }: { id: number; answer: string }) => api.answerQuestions(id, answer) })
+  const grantPermissionsMutation = useMutation({ mutationFn: api.grantPermissions })
 
   const byColumn = useMemo(() => {
     const grouped = Object.fromEntries(COLUMNS.map((column) => [column.id, [] as WorkItem[]])) as Record<BoardColumnId, WorkItem[]>
@@ -778,7 +800,11 @@ function Board({
       if (columnId === 'development') {
         if (ticket.status === 'human_review') throw new Error('Reject from the ticket detail to send work back to Development.')
         if (ticket.status === 'done') throw new Error('Done tickets cannot be restarted from the board.')
-        await startMutation.mutateAsync(draggingId)
+        if (ticket.can_resume_workflow) {
+          await resumeMutation.mutateAsync(draggingId)
+        } else {
+          await startMutation.mutateAsync(draggingId)
+        }
       } else if (columnId === 'backlog') {
         await moveMutation.mutateAsync({ id: draggingId, status: 'backlog' })
       } else if (columnId === 'review') {
@@ -801,6 +827,16 @@ function Board({
       onChanged(ticketId)
     } catch (error) {
       onError(error instanceof Error ? error.message : 'Answer failed')
+      throw error
+    }
+  }
+
+  async function grantPermissions(ticketId: number) {
+    try {
+      await grantPermissionsMutation.mutateAsync(ticketId)
+      onChanged(ticketId)
+    } catch (error) {
+      onError(error instanceof Error ? error.message : 'Permission grant failed')
       throw error
     }
   }
@@ -847,6 +883,7 @@ function Board({
                     setDragOver(null)
                   }}
                   onAnswerQuestions={(answer) => answerQuestions(ticket.id, answer)}
+                  onGrantPermissions={() => grantPermissions(ticket.id)}
                 />
               ))}
               {byColumn[column.id].length === 0 && <div className="empty">{column.empty}</div>}
@@ -893,6 +930,7 @@ function TicketCard({
   onDragStart,
   onDragEnd,
   onAnswerQuestions,
+  onGrantPermissions,
 }: {
   ticket: WorkItem
   dragging: boolean
@@ -900,13 +938,17 @@ function TicketCard({
   onDragStart: () => void
   onDragEnd: () => void
   onAnswerQuestions: (answer: string) => Promise<void>
+  onGrantPermissions: () => Promise<void>
 }) {
   const [answer, setAnswer] = useState('')
   const [submittingAnswer, setSubmittingAnswer] = useState(false)
+  const [grantingPermission, setGrantingPermission] = useState(false)
   const active = ticket.status === 'in_development' || ticket.status === 'agent_review'
   const blocked = ticket.status === 'blocked'
   const cardPhase = taskPhase(ticket)
   const pendingQuestions = ticket.pending_human_input?.type === 'questions' ? ticket.pending_human_input.questions : []
+  const pendingPermission = ticket.pending_human_input?.type === 'permission_request' ? ticket.pending_human_input : null
+  const blocker = ticket.open_blocking_finding_preview[0]
 
   async function submitAnswer(event: FormEvent) {
     event.preventDefault()
@@ -921,10 +963,21 @@ function TicketCard({
     }
   }
 
+  async function grantPermission(event: FormEvent) {
+    event.preventDefault()
+    event.stopPropagation()
+    setGrantingPermission(true)
+    try {
+      await onGrantPermissions()
+    } finally {
+      setGrantingPermission(false)
+    }
+  }
+
   return (
     <article
-      className={`card ${dragging ? 'card--dragging' : ''} ${active ? 'card--agent' : ''} ${blocked ? 'card--blocked' : ''} ${pendingQuestions.length > 0 ? 'card--hitl' : ''}`}
-      draggable={pendingQuestions.length === 0}
+      className={`card ${dragging ? 'card--dragging' : ''} ${active ? 'card--agent' : ''} ${blocked ? 'card--blocked' : ''} ${pendingQuestions.length > 0 || pendingPermission ? 'card--hitl' : ''}`}
+      draggable={pendingQuestions.length === 0 && !pendingPermission}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
       onClick={onOpen}
@@ -962,6 +1015,32 @@ function TicketCard({
         <span className="agent-dot" />
         {ticket.current_agent_status || ticket.latest_event_summary || cardPhase.label}
       </div>
+      {pendingPermission && (
+        <form
+          className="hitl-card hitl-card--permission"
+          onSubmit={grantPermission}
+          onClick={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+        >
+          <div className="hitl-card__head">
+            <strong>Claude Needs Permission</strong>
+            <span>write access</span>
+          </div>
+          <p>{String(pendingPermission.payload_json?.message || 'Allow Claude to edit this ticket\'s isolated worktree.')}</p>
+          {typeof pendingPermission.payload_json?.worktree_path === 'string' && (
+            <p className="hitl-card__path">{pendingPermission.payload_json.worktree_path}</p>
+          )}
+          <Button type="submit" disabled={grantingPermission} size="sm">
+            Grant Permission & Resume
+          </Button>
+        </form>
+      )}
+      {!pendingPermission && blocker && (
+        <div className="blocker-preview">
+          <strong>Human Review blocked by: {blocker.title}</strong>
+          {blocker.suggested_fix && <span>{blocker.suggested_fix}</span>}
+        </div>
+      )}
       {pendingQuestions.length > 0 && (
         <form
           className="hitl-card"
@@ -1124,11 +1203,13 @@ function TicketDetail({
   const saveBrief = useMutation({ mutationFn: () => api.updateWorkItem(workItemId, { execution_brief: brief }) })
   const approveBrief = useMutation({ mutationFn: () => api.approveBrief(workItemId) })
   const start = useMutation({ mutationFn: () => api.startImplementation(workItemId) })
+  const resume = useMutation({ mutationFn: () => api.resumeWorkflow(workItemId) })
   const addComment = useMutation({ mutationFn: () => api.addComment(workItemId, comment) })
   const approveDone = useMutation({ mutationFn: () => api.approveDone(workItemId, approvalComment) })
   const reject = useMutation({ mutationFn: () => api.reject(workItemId, rejectComment) })
   const cancelRun = useMutation({ mutationFn: api.cancelRun })
   const resetAgenticWork = useMutation({ mutationFn: () => api.resetAgenticWork(workItemId) })
+  const grantPermissions = useMutation({ mutationFn: () => api.grantPermissions(workItemId) })
 
   async function handleMutation<T>(mutation: { mutateAsync: () => Promise<T> }, done?: (data: T) => void) {
     try {
@@ -1167,12 +1248,16 @@ function TicketDetail({
             ticket={ticket}
             activeRun={activeRun}
             startPending={start.isPending}
+            resumePending={resume.isPending}
+            grantPermissionPending={grantPermissions.isPending}
             resetPending={resetAgenticWork.isPending}
             approvalComment={approvalComment}
             rejectComment={rejectComment}
             setApprovalComment={setApprovalComment}
             setRejectComment={setRejectComment}
             onStart={() => handleMutation(start, (data) => onChanged(data.work_item))}
+            onResume={() => handleMutation(resume, (data) => onChanged(data.work_item))}
+            onGrantPermissions={() => handleMutation(grantPermissions, onChanged)}
             onApproveDone={() => handleMutation(approveDone, onChanged)}
             onReject={() => handleMutation(reject, onChanged)}
             onCancelRun={() => activeRun && cancelRun.mutate(activeRun.id)}
@@ -1284,12 +1369,16 @@ function HumanGate({
   ticket,
   activeRun,
   startPending,
+  resumePending,
+  grantPermissionPending,
   resetPending,
   approvalComment,
   rejectComment,
   setApprovalComment,
   setRejectComment,
   onStart,
+  onResume,
+  onGrantPermissions,
   onApproveDone,
   onReject,
   onCancelRun,
@@ -1298,19 +1387,26 @@ function HumanGate({
   ticket: WorkItem
   activeRun?: AgentRun
   startPending: boolean
+  resumePending: boolean
+  grantPermissionPending: boolean
   resetPending: boolean
   approvalComment: string
   rejectComment: string
   setApprovalComment: (value: string) => void
   setRejectComment: (value: string) => void
   onStart: () => void
+  onResume: () => void
+  onGrantPermissions: () => void
   onApproveDone: () => void
   onReject: () => void
   onCancelRun: () => void
   onReset: () => void
 }) {
   const gate = humanGateState(ticket, activeRun)
-  const canStart = Boolean(ticket.brief_approved_at) && !activeRun && (ticket.status === 'ready' || ticket.status === 'blocked')
+  const canStart = Boolean(ticket.brief_approved_at) && !activeRun && ticket.status === 'ready' && !ticket.can_resume_workflow
+  const canResume = ticket.can_resume_workflow && !activeRun
+  const pendingPermission = ticket.pending_human_input?.type === 'permission_request' ? ticket.pending_human_input : null
+  const blocker = ticket.open_blocking_finding_preview[0]
   const canReset = ticket.status !== 'done'
   return (
     <Panel title="Human Gate" aside={gate.aside}>
@@ -1325,6 +1421,23 @@ function HumanGate({
           </Button>
         )}
       </div>
+      {pendingPermission && (
+        <div className="permission-callout">
+          <strong>Claude needs write permission</strong>
+          <p>{String(pendingPermission.payload_json?.message || 'Allow Claude to edit this ticket\'s isolated worktree.')}</p>
+          {typeof pendingPermission.payload_json?.worktree_path === 'string' && <code>{pendingPermission.payload_json.worktree_path}</code>}
+          <Button type="button" disabled={grantPermissionPending} onClick={onGrantPermissions}>
+            Grant Permission & Resume
+          </Button>
+        </div>
+      )}
+      {!pendingPermission && blocker && (
+        <div className="permission-callout permission-callout--blocked">
+          <strong>Human Review blocked by: {blocker.title}</strong>
+          {blocker.file_path && <code>{blocker.file_path}</code>}
+          {blocker.suggested_fix && <p>{blocker.suggested_fix}</p>}
+        </div>
+      )}
       {ticket.status === 'human_review' ? (
         <div className="human-review-box">
           <Input value={approvalComment} onChange={(event) => setApprovalComment(event.target.value)} placeholder="Optional approval note" />
@@ -1340,7 +1453,12 @@ function HumanGate({
         <div className="action-row">
           {canStart && (
             <Button type="button" disabled={startPending} onClick={onStart}>
-              {ticket.status === 'blocked' ? 'Resume Work' : 'Start Work'}
+              Start Work
+            </Button>
+          )}
+          {canResume && (
+            <Button type="button" disabled={resumePending} onClick={onResume}>
+              Resume Workflow
             </Button>
           )}
           {canReset && (
@@ -1484,6 +1602,13 @@ function taskPhase(ticket: WorkItem, activeRun?: AgentRun): TaskPhase {
     return { label: 'Human review required', detail: 'Agents have finished their pass. Approve the task or reject it with revision feedback.', tone: 'review' }
   }
   if (ticket.status === 'blocked') {
+    if (ticket.pending_human_input?.type === 'permission_request') {
+      return { label: 'Claude needs write permission', detail: 'Grant isolated worktree edit access to continue implementation.', tone: 'warning' }
+    }
+    const blocker = ticket.open_blocking_finding_preview[0]
+    if (blocker) {
+      return { label: 'Human Review blocked', detail: blocker.title, tone: 'blocked' }
+    }
     return { label: 'Blocked', detail: ticket.latest_event_summary || 'The workflow needs operator attention before it can continue.', tone: 'blocked' }
   }
   if (ticket.status === 'done') {
@@ -1508,10 +1633,17 @@ function humanGateState(ticket: WorkItem, activeRun?: AgentRun): { title: string
   if (activeRun) {
     return { title: 'Agents are working', body: 'The current run is live. You can cancel it, but the graph trace and artifacts are updating automatically.', aside: `run #${activeRun.id}`, tone: 'running' }
   }
+  if (ticket.pending_human_input?.type === 'permission_request') {
+    return { title: 'Claude needs permission', body: 'Implementation is paused until Claude can edit the isolated worktree for this project.', aside: 'permission', tone: 'warning' }
+  }
   if (ticket.status === 'human_review') {
     return { title: 'Final human decision', body: 'Approve only if the implementation meets the brief. Reject with concrete feedback to send it back through the graph.', aside: 'action required', tone: 'review' }
   }
   if (ticket.status === 'blocked') {
+    const blocker = ticket.open_blocking_finding_preview[0]
+    if (blocker) {
+      return { title: 'Human Review blocked', body: `${blocker.title}${blocker.suggested_fix ? `: ${blocker.suggested_fix}` : ''}`, aside: 'blocked', tone: 'blocked' }
+    }
     return { title: 'Blocked by workflow', body: ticket.latest_event_summary || 'Inspect findings and decisions, then resume or reset agent work.', aside: 'blocked', tone: 'blocked' }
   }
   if (ticket.status === 'ready') {

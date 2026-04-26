@@ -82,6 +82,9 @@ def apply_safe_schema_updates() -> None:
         return
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE work_items ADD COLUMN IF NOT EXISTS workflow_thread_id VARCHAR(120)"))
+        conn.execute(text("ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS process_pid INTEGER"))
+        conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS agent_write_access_enabled BOOLEAN DEFAULT FALSE NOT NULL"))
+        conn.execute(text("ALTER TABLE projects ADD COLUMN IF NOT EXISTS agent_write_access_approved_at TIMESTAMP WITH TIME ZONE"))
         conn.execute(text("ALTER TABLE projects DROP COLUMN IF EXISTS project_type"))
         conn.execute(text("ALTER TABLE projects DROP COLUMN IF EXISTS worktree_root"))
         conn.execute(text("ALTER TABLE projects DROP COLUMN IF EXISTS test_command"))

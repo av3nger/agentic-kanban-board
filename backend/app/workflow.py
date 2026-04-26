@@ -55,6 +55,16 @@ class WorkflowError(RuntimeError):
     pass
 
 
+class WorkflowCancelled(RuntimeError):
+    pass
+
+
+class WorkflowPermissionRequired(RuntimeError):
+    def __init__(self, payload: dict[str, Any]):
+        super().__init__(str(payload.get("message") or "Claude needs write permission"))
+        self.payload = payload
+
+
 @dataclass(frozen=True)
 class StreamedProcessResult:
     returncode: int
@@ -76,6 +86,15 @@ GRAPH_NODES = {
     "adjust": "Adjust",
     "human_review": "Human Review",
 }
+
+CLAUDE_BUILDER_AGENT_NAME = "kanban-builder"
+CLAUDE_BUILDER_AGENT = {
+    CLAUDE_BUILDER_AGENT_NAME: {
+        "description": "Implements approved kanban tickets only inside the provided isolated git worktree.",
+        "prompt": "You are the implementation agent for a local project board. Edit only files inside the current isolated worktree. Do not commit, push, merge, or modify the operator's main checkout. If a required edit or command is blocked by permissions, stop immediately and report the exact tool, path, and permission needed.",
+    }
+}
+DEFAULT_CLAUDE_BUILD_ALLOWED_TOOLS = "Read,Glob,Grep,LS,Edit,MultiEdit,Write,Bash(git *),Bash(npm *),Bash(pnpm *),Bash(yarn *),Bash(composer *),Bash(php *)"
 
 CTO_ACTIONS = {
     "prepare_worktree",
@@ -148,7 +167,7 @@ def _truncate(value: str | None, limit: int = 100_000) -> str | None:
 
 
 def _agent_timeout() -> int:
-    return int(os.getenv("AGENT_TIMEOUT_SECONDS", "1800"))
+    return int(os.getenv("AGENT_TIMEOUT_SECONDS", "7200"))
 
 
 def _fake_agents_enabled() -> bool:
@@ -262,8 +281,8 @@ def _claude_plan_command(prompt: str) -> list[str]:
     )
 
 
-def _claude_build_command(prompt: str) -> list[str]:
-    return _claude_command(
+def _claude_build_command(prompt: str, worktree_path: str | Path | None = None) -> list[str]:
+    command = _claude_command(
         prompt,
         command_env="CLAUDE_BUILD_COMMAND",
         model_env="CLAUDE_BUILD_MODEL",
@@ -271,6 +290,26 @@ def _claude_build_command(prompt: str) -> list[str]:
         default_model="opus",
         default_effort="high",
     )
+    if _command_from_env("CLAUDE_BUILD_COMMAND") is not None:
+        return command
+
+    prompt_arg = command.pop()
+    command.extend(
+        [
+            "--agents",
+            json.dumps(CLAUDE_BUILDER_AGENT, separators=(",", ":")),
+            "--agent",
+            os.getenv("CLAUDE_BUILD_AGENT", CLAUDE_BUILDER_AGENT_NAME),
+            "--permission-mode",
+            os.getenv("CLAUDE_BUILD_PERMISSION_MODE", "acceptEdits"),
+            "--allowedTools",
+            os.getenv("CLAUDE_BUILD_ALLOWED_TOOLS", DEFAULT_CLAUDE_BUILD_ALLOWED_TOOLS),
+        ]
+    )
+    if worktree_path:
+        command.extend(["--add-dir", str(worktree_path), "--"])
+    command.append(prompt_arg)
+    return command
 
 
 def _codex_plan_review_command(prompt: str) -> list[str]:
@@ -293,6 +332,37 @@ def _codex_review_command(prompt: str) -> list[str]:
         default_model="gpt-5.5",
         default_effort="high",
     )
+
+
+PERMISSION_BLOCK_PATTERNS = (
+    re.compile(r"\bpermission(?:s)?\b.*\b(?:denied|blocked|required|needed)\b", re.IGNORECASE),
+    re.compile(r"\b(?:edit|write|file write|tool).*\bblocked\b", re.IGNORECASE),
+    re.compile(r"\bno code changes were made\b.*\b(?:permission|blocked|write|edit)\b", re.IGNORECASE | re.DOTALL),
+    re.compile(r"\b(?:could not|unable to|can't)\b.*\b(?:edit|write|modify)\b", re.IGNORECASE),
+)
+
+
+def _detect_permission_blocked_output(stdout: str, stderr: str) -> str | None:
+    text = "\n".join(part for part in [stdout, stderr] if part).strip()
+    if not text:
+        return None
+    for pattern in PERMISSION_BLOCK_PATTERNS:
+        if pattern.search(text):
+            return _truncate(text, 1600)
+    return None
+
+
+def _permission_request_payload(work_item: WorkItem, raw_message: str | None = None) -> dict[str, Any]:
+    return {
+        "type": "permission_request",
+        "title": "Claude needs write permission",
+        "message": "Claude needs permission to edit this project's isolated worktree before implementation can continue.",
+        "worktree_path": work_item.worktree_path,
+        "repo_path": work_item.project.repo_path,
+        "permission_mode": os.getenv("CLAUDE_BUILD_PERMISSION_MODE", "acceptEdits"),
+        "agent": os.getenv("CLAUDE_BUILD_AGENT", CLAUDE_BUILDER_AGENT_NAME),
+        "raw_message": raw_message,
+    }
 
 
 def _run_subprocess(command: list[str], cwd: str | Path, *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
@@ -345,6 +415,17 @@ def _completion_message(node_id: str, node_label: str, returncode: int) -> str:
     return success_messages.get(node_id, f"{node_label} complete")
 
 
+def _raise_if_run_cancelled(db: Session, agent_run_id: int | None) -> None:
+    if agent_run_id is None:
+        return
+    run = db.get(AgentRun, agent_run_id)
+    if run is None:
+        return
+    db.refresh(run)
+    if run.status == AgentRunStatus.CANCELLED:
+        raise WorkflowCancelled(f"Agent run #{agent_run_id} was cancelled")
+
+
 def _run_streamed_process(
     db: Session,
     work_item: WorkItem,
@@ -378,6 +459,7 @@ def _run_streamed_process(
             bufsize=1,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            start_new_session=True,
         )
     except FileNotFoundError as exc:
         create_graph_event(
@@ -393,6 +475,12 @@ def _run_streamed_process(
         raise WorkflowError(
             f"Command not found: {command[0] if isinstance(command, list) else command}"
         ) from exc
+
+    if agent_run_id is not None:
+        run = db.get(AgentRun, agent_run_id)
+        if run is not None:
+            run.process_pid = process.pid
+            db.commit()
 
     selector = selectors.DefaultSelector()
     stdout_parts: list[str] = []
@@ -448,6 +536,7 @@ def _run_streamed_process(
                 flush_output()
         returncode = process.wait(timeout=1)
         flush_output(force=True)
+        _raise_if_run_cancelled(db, agent_run_id)
     except Exception as exc:
         flush_output(force=True)
         if process.poll() is None:
@@ -1137,7 +1226,7 @@ def run_claude(
         )
         return run
 
-    command = _claude_build_command(prompt)
+    command = _claude_build_command(prompt, worktree_path=work_item.worktree_path)
     try:
         result = _run_streamed_process(
             db,
@@ -1166,6 +1255,20 @@ def run_claude(
         "stderr": _truncate(result.stderr),
         "parsed": _extract_json_object(result.stdout or ""),
     }
+    permission_blocked = _detect_permission_blocked_output(result.stdout or "", result.stderr or "")
+    if permission_blocked:
+        _fail_run(db, run, "Claude needs write permission", output_json)
+        create_event(
+            db,
+            work_item.id,
+            "permission_required",
+            "Claude needs write permission before implementation can continue",
+            severity=EventSeverity.WARNING,
+            agent_run_id=run.id,
+            current_agent_status="Development · Claude needs write permission",
+            payload_json={"raw_message": permission_blocked},
+        )
+        raise WorkflowPermissionRequired(_permission_request_payload(work_item, permission_blocked))
     if result.returncode != 0:
         _fail_run(db, run, "Claude command failed", output_json)
         create_event(
@@ -1695,6 +1798,27 @@ def _latest_review_has_blocking_findings(review: dict[str, Any] | None) -> bool:
     return any(bool(finding.get("blocking", False)) for finding in review.get("findings", []))
 
 
+def _blocking_finding_titles(review: dict[str, Any] | None) -> list[str]:
+    if not isinstance(review, dict):
+        return []
+    titles: list[str] = []
+    for finding in review.get("findings", []):
+        if isinstance(finding, dict) and bool(finding.get("blocking", False)):
+            titles.append(str(finding.get("title") or "Blocking finding"))
+    return titles
+
+
+def _human_review_blocked_reason(review: dict[str, Any] | None) -> str:
+    titles = _blocking_finding_titles(review)
+    if not titles:
+        return "Human Review blocked by open blocking findings."
+    first_title = titles[0]
+    extra = len(titles) - 1
+    suffix = f" and {extra} more" if extra > 0 else ""
+    finding_label = "finding" if len(titles) == 1 else "findings"
+    return f"Human Review blocked by {len(titles)} blocking {finding_label}: {first_title}{suffix}."
+
+
 def _state_summary(state: WorkflowState) -> dict[str, Any]:
     return {
         "worktree_ready": bool(state.get("worktree_ready")),
@@ -1966,7 +2090,7 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
                 reason = "Guardrail requires agent review before human review."
             elif _latest_review_has_blocking_findings(state.get("review")):
                 action = "adjust" if work_item.review_round < work_item.max_review_rounds else "block"
-                reason = "Guardrail prevented Human Review while blocking findings remain."
+                reason = _human_review_blocked_reason(state.get("review"))
 
         create_graph_event(
             db,
@@ -1985,7 +2109,11 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
             "success",
             f"Guardrails routed to `{action}`. {reason}",
             severity=EventSeverity.SUCCESS if action != "block" else EventSeverity.WARNING,
-            payload_json={"action": action, "reason": reason},
+            payload_json={
+                "action": action,
+                "reason": reason,
+                "blocking_finding_titles": _blocking_finding_titles(state.get("review")),
+            },
         )
         return {**state, "guarded_action": action, "guardrail_reason": reason}
 
@@ -2106,12 +2234,36 @@ def questions_node(state: WorkflowState) -> WorkflowState:
 
 
 def develop_node(state: WorkflowState) -> WorkflowState:
-    with SessionLocal() as db:
-        work_item = db.get(WorkItem, state["work_item_id"])
-        if work_item is None:
-            return {**state, "blocked": True, "block_reason": "Work item not found"}
-        run = run_claude(db, work_item, state.get("plan"), state.get("plan_review"))
-        return {**state, "developed": True, "claude_run_id": run.id}
+    while True:
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, state["work_item_id"])
+            if work_item is None:
+                return {**state, "blocked": True, "block_reason": "Work item not found"}
+            if not work_item.project.agent_write_access_enabled:
+                payload = _permission_request_payload(work_item)
+            else:
+                payload = None
+
+        if payload is not None:
+            grant = interrupt(payload)
+            granted = bool(grant.get("granted") if isinstance(grant, dict) else grant)
+            if not granted:
+                return {**state, "blocked": True, "block_reason": "Claude write permission was not granted"}
+            continue
+
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, state["work_item_id"])
+            if work_item is None:
+                return {**state, "blocked": True, "block_reason": "Work item not found"}
+            try:
+                run = run_claude(db, work_item, state.get("plan"), state.get("plan_review"))
+            except WorkflowPermissionRequired as exc:
+                grant = interrupt(exc.payload)
+                granted = bool(grant.get("granted") if isinstance(grant, dict) else grant)
+                if not granted:
+                    return {**state, "blocked": True, "block_reason": "Claude write permission was not granted"}
+                continue
+            return {**state, "developed": True, "claude_run_id": run.id}
 
 
 def collect_files_node(state: WorkflowState) -> WorkflowState:
@@ -2335,7 +2487,12 @@ def _persist_workflow_interrupt(
         )
     )
     work_item.status = WorkItemStatus.BLOCKED
-    work_item.current_agent_status = "Development · waiting for your answer"
+    current_status = (
+        "Development · Claude needs write permission"
+        if interrupt_type == "permission_request"
+        else "Development · waiting for your answer"
+    )
+    work_item.current_agent_status = current_status
     db.commit()
 
     questions = [str(question).strip() for question in payload.get("questions", []) if str(question).strip()]
@@ -2343,31 +2500,38 @@ def _persist_workflow_interrupt(
         body = "Agents need your input before development continues:\n\n" + "\n".join(
             f"- {question}" for question in questions
         )
+    elif interrupt_type == "permission_request":
+        body = str(
+            payload.get("message")
+            or "Claude needs permission to edit this project's isolated worktree before implementation can continue."
+        )
     else:
         body = str(payload.get("message") or payload.get("title") or "Agents need your input.")
+    node_id = "claude_development" if interrupt_type == "permission_request" else "questions"
+    event_message = "Claude is waiting for write permission" if interrupt_type == "permission_request" else "Agents are waiting for your answer"
     create_comment(db, work_item_id, body, author_type=CommentAuthorType.SYSTEM)
     create_graph_event(
         db,
         work_item_id,
-        "questions",
-        GRAPH_NODES["questions"],
+        node_id,
+        GRAPH_NODES[node_id],
         "running",
-        "Agents are waiting for your answer",
+        event_message,
         severity=EventSeverity.WARNING,
         payload_json=payload,
-        current_agent_status="Development · waiting for your answer",
+        current_agent_status=current_status,
     )
     create_event(
         db,
         work_item_id,
-        "human_input_required",
-        "Workflow paused for human input",
+        "permission_required" if interrupt_type == "permission_request" else "human_input_required",
+        event_message if interrupt_type == "permission_request" else "Workflow paused for human input",
         severity=EventSeverity.WARNING,
-        current_agent_status="Development · waiting for your answer",
+        current_agent_status=current_status,
     )
 
 
-def _stream_workflow(work_item_id: int, graph_input: dict[str, Any] | Command) -> None:
+def _stream_workflow(work_item_id: int, graph_input: dict[str, Any] | Command | None) -> None:
     with SessionLocal() as db:
         work_item = db.get(WorkItem, work_item_id)
         if work_item is None:
@@ -2404,6 +2568,8 @@ def execute_workflow(work_item_id: int) -> None:
                 current_agent_status="Implementation starting",
             )
         _stream_workflow(work_item_id, {"work_item_id": work_item_id, "step_count": 0})
+    except WorkflowCancelled:
+        return
     except Exception as exc:  # noqa: BLE001 - background task must persist failures.
         with SessionLocal() as db:
             work_item = db.get(WorkItem, work_item_id)
@@ -2422,7 +2588,7 @@ def execute_workflow(work_item_id: int) -> None:
             )
 
 
-def resume_workflow(work_item_id: int, answer: str) -> None:
+def resume_workflow_with_payload(work_item_id: int, resume_payload: dict[str, Any], event_message: str) -> None:
     try:
         with SessionLocal() as db:
             work_item = db.get(WorkItem, work_item_id)
@@ -2438,10 +2604,60 @@ def resume_workflow(work_item_id: int, answer: str) -> None:
                 db,
                 work_item.id,
                 "workflow_resumed",
-                "Implementation workflow resumed from human input",
+                event_message,
                 current_agent_status="Implementation resuming",
             )
-        _stream_workflow(work_item_id, Command(resume={"answer": answer}))
+        _stream_workflow(work_item_id, Command(resume=resume_payload))
+    except WorkflowCancelled:
+        return
+    except Exception as exc:  # noqa: BLE001 - background task must persist failures.
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, work_item_id)
+            if work_item is None:
+                return
+            work_item.status = WorkItemStatus.BLOCKED
+            work_item.current_agent_status = "Blocked · workflow resume failed"
+            db.commit()
+            create_event(
+                db,
+                work_item_id,
+                "failed",
+                f"Workflow resume failed: {exc}",
+                severity=EventSeverity.ERROR,
+                current_agent_status="Blocked · workflow resume failed",
+            )
+
+
+def resume_workflow(work_item_id: int, answer: str) -> None:
+    resume_workflow_with_payload(
+        work_item_id,
+        {"answer": answer},
+        "Implementation workflow resumed from human input",
+    )
+
+
+def continue_workflow(work_item_id: int) -> None:
+    try:
+        with SessionLocal() as db:
+            work_item = db.get(WorkItem, work_item_id)
+            if work_item is None:
+                return
+            validate_ready_for_implementation(work_item)
+            if not work_item.workflow_thread_id:
+                raise WorkflowError("Cannot resume workflow without a LangGraph thread")
+            work_item.status = WorkItemStatus.IN_DEVELOPMENT
+            work_item.current_agent_status = "Implementation resuming"
+            db.commit()
+            create_event(
+                db,
+                work_item.id,
+                "workflow_resumed",
+                "Implementation workflow resumed from last checkpoint",
+                current_agent_status="Implementation resuming",
+            )
+        _stream_workflow(work_item_id, None)
+    except WorkflowCancelled:
+        return
     except Exception as exc:  # noqa: BLE001 - background task must persist failures.
         with SessionLocal() as db:
             work_item = db.get(WorkItem, work_item_id)

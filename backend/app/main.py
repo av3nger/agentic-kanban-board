@@ -67,17 +67,31 @@ from app.services import (
     get_work_item_or_404,
     list_filesystem_directories,
     list_project_branches,
+    mark_cancelled_workflow_resumable,
+    pause_agentic_work,
     project_to_summary,
+    recover_interrupted_workflows,
     reset_agentic_work,
     validate_ready_for_implementation,
+    validate_resume_ready,
     work_item_to_read,
 )
-from app.workflow import execute_workflow, resume_workflow
+from app.services import (
+    cancel_agent_run as cancel_agent_run_service,
+)
+from app.workflow import (
+    continue_workflow,
+    execute_workflow,
+    resume_workflow,
+    resume_workflow_with_payload,
+)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    with SessionLocal() as db:
+        recover_interrupted_workflows(db)
     yield
 
 
@@ -112,6 +126,8 @@ def list_projects(db: Session = Depends(get_db)) -> list[ProjectSummary]:
 @app.post("/projects", response_model=ProjectRead, status_code=status.HTTP_201_CREATED)
 def create_project(payload: ProjectCreate, db: Session = Depends(get_db)) -> Project:
     project = Project(**payload.model_dump())
+    if project.agent_write_access_enabled:
+        project.agent_write_access_approved_at = utcnow()
     db.add(project)
     db.commit()
     db.refresh(project)
@@ -132,7 +148,17 @@ def get_project_branches(project_id: int, db: Session = Depends(get_db)) -> Proj
 @app.patch("/projects/{project_id}", response_model=ProjectRead)
 def update_project(project_id: int, payload: ProjectUpdate, db: Session = Depends(get_db)) -> Project:
     project = get_project_or_404(db, project_id)
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    data = payload.model_dump(exclude_unset=True)
+    repo_changed = "repo_path" in data and data["repo_path"] != project.repo_path
+    if repo_changed and "agent_write_access_enabled" not in data:
+        project.agent_write_access_enabled = False
+        project.agent_write_access_approved_at = None
+    if "agent_write_access_enabled" in data:
+        if data["agent_write_access_enabled"]:
+            project.agent_write_access_approved_at = utcnow()
+        else:
+            project.agent_write_access_approved_at = None
+    for key, value in data.items():
         setattr(project, key, value)
     db.commit()
     db.refresh(project)
@@ -242,6 +268,8 @@ def update_work_item(work_item_id: int, payload: WorkItemUpdate, db: Session = D
 def move_work_item(work_item_id: int, payload: WorkItemMove, db: Session = Depends(get_db)) -> WorkItemRead:
     item = get_work_item_or_404(db, work_item_id)
     ensure_not_done_transition(payload.status)
+    if payload.status == WorkItemStatus.BACKLOG:
+        return work_item_to_read(db, pause_agentic_work(db, item))
     if payload.status == WorkItemStatus.READY and item.brief_approved_at is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Approve the execution brief before moving to Ready")
     if payload.status == WorkItemStatus.IN_DEVELOPMENT:
@@ -291,6 +319,29 @@ def start_implementation(
     return StartImplementationResponse(work_item=work_item_to_read(db, item), message="Implementation queued")
 
 
+@app.post("/work-items/{work_item_id}/resume-workflow", response_model=StartImplementationResponse)
+def resume_existing_workflow(
+    work_item_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> StartImplementationResponse:
+    item = get_work_item_or_404(db, work_item_id)
+    validate_resume_ready(db, item)
+    item.status = WorkItemStatus.IN_DEVELOPMENT
+    item.current_agent_status = "Workflow resume queued"
+    db.commit()
+    create_event(
+        db,
+        item.id,
+        "workflow_resume_queued",
+        "Workflow resume queued from last checkpoint",
+        current_agent_status="Workflow resume queued",
+    )
+    background_tasks.add_task(continue_workflow, work_item_id)
+    db.refresh(item)
+    return StartImplementationResponse(work_item=work_item_to_read(db, item), message="Workflow resume queued")
+
+
 @app.post("/work-items/{work_item_id}/answer-questions", response_model=WorkItemRead)
 def answer_questions(
     work_item_id: int,
@@ -320,6 +371,44 @@ def answer_questions(
         current_agent_status="Answer received · resuming workflow",
     )
     background_tasks.add_task(resume_workflow, work_item_id, payload.answer)
+    db.refresh(item)
+    return work_item_to_read(db, item)
+
+
+@app.post("/work-items/{work_item_id}/grant-permissions", response_model=WorkItemRead)
+def grant_permissions(
+    work_item_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> WorkItemRead:
+    item = get_work_item_or_404(db, work_item_id)
+    interrupt = get_pending_workflow_interrupt(db, work_item_id, "permission_request")
+    if interrupt is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No pending permission request for this ticket")
+    assert_no_active_agent_run(db, work_item_id)
+
+    item.project.agent_write_access_enabled = True
+    item.project.agent_write_access_approved_at = utcnow()
+    interrupt.status = WorkflowInterruptStatus.ANSWERED
+    interrupt.response_json = {"granted": True}
+    interrupt.answered_at = utcnow()
+    item.status = WorkItemStatus.IN_DEVELOPMENT
+    item.current_agent_status = "Permission granted · resuming workflow"
+    db.commit()
+    create_event(
+        db,
+        item.id,
+        "permission_granted",
+        "Human granted Claude write access to isolated worktrees; workflow queued to resume",
+        severity=EventSeverity.SUCCESS,
+        current_agent_status="Permission granted · resuming workflow",
+    )
+    background_tasks.add_task(
+        resume_workflow_with_payload,
+        work_item_id,
+        {"granted": True},
+        "Implementation workflow resumed after write permission was granted",
+    )
     db.refresh(item)
     return work_item_to_read(db, item)
 
@@ -522,19 +611,11 @@ def cancel_agent_run(agent_run_id: int, db: Session = Depends(get_db)) -> AgentR
     run = get_agent_run_or_404(db, agent_run_id)
     if run.status in {AgentRunStatus.COMPLETED, AgentRunStatus.FAILED, AgentRunStatus.CANCELLED}:
         return run
-    run.status = AgentRunStatus.CANCELLED
-    run.completed_at = utcnow()
-    db.commit()
-    db.refresh(run)
-    create_event(
-        db,
-        run.work_item_id,
-        "cancelled",
-        f"Cancelled {run.agent_type.value} run #{run.id}",
-        severity=EventSeverity.WARNING,
-        agent_run_id=run.id,
-    )
-    return run
+    cancelled_run = cancel_agent_run_service(db, run)
+    work_item = db.get(WorkItem, cancelled_run.work_item_id)
+    if work_item is not None:
+        mark_cancelled_workflow_resumable(db, work_item)
+    return cancelled_run
 
 
 @app.get("/work-items/{work_item_id}/file-changes", response_model=list[FileChangeRead])

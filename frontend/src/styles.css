@@ -260,6 +260,10 @@ code, pre, .ticket-id, .workspace-chip { font-family: "JetBrains Mono", ui-monos
 .settings-field { display: grid; gap: 7px; min-width: 0; }
 .settings-field--wide { width: 100%; }
 .settings-label { font-size: 12px; font-weight: 700; color: var(--text-soft); }
+.settings-check { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-soft); font-weight: 800; color: var(--text); }
+.settings-check input { margin-top: 3px; width: 16px; height: 16px; accent-color: var(--accent); }
+.settings-check span { display: grid; gap: 4px; }
+.settings-check small { color: var(--text-muted); font-size: 12px; font-weight: 600; line-height: 1.4; }
 .field-stack { display: grid; gap: 8px; }
 .field-hint { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.4; }
 .repo-path-picker, .branch-picker-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
@@ -381,6 +385,13 @@ code, pre, .ticket-id, .workspace-chip { font-family: "JetBrains Mono", ui-monos
 .hitl-card ul { margin: 0; padding-left: 18px; color: var(--text-soft); line-height: 1.42; font-size: 12.5px; }
 .hitl-card li + li { margin-top: 5px; }
 .hitl-card textarea { min-height: 74px; font-size: 12.5px; }
+.hitl-card--permission { border-color: #fde68a; background: linear-gradient(180deg, #fffbeb, #fff); }
+.hitl-card--permission .hitl-card__head strong { color: #92400e; }
+.hitl-card--permission .hitl-card__head span { background: #fef3c7; color: #92400e; }
+.hitl-card p { margin: 0; color: var(--text-soft); line-height: 1.4; font-size: 12.5px; }
+.hitl-card__path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: "JetBrains Mono", monospace; color: #92400e !important; }
+.blocker-preview { display: grid; gap: 5px; margin-top: 10px; padding: 10px; border: 1px solid #fecaca; border-radius: 11px; background: #fff7f7; color: #991b1b; font-size: 12px; line-height: 1.35; }
+.blocker-preview span { color: var(--text-soft); }
 .mini-badge { border-radius: 999px; padding: 3px 7px; background: var(--surface-soft); border: 1px solid var(--border); color: var(--text-soft); font-size: 10.5px; font-weight: 800; text-transform: uppercase; }
 .empty, .empty-state, .muted-box {
   display: grid;
@@ -479,6 +490,12 @@ code, pre, .ticket-id, .workspace-chip { font-family: "JetBrains Mono", ui-monos
 .human-gate--blocked { border-color: #fecaca; background: #fff7f7; }
 .human-gate--warning { border-color: #fde68a; background: #fffbeb; }
 .human-gate--success { border-color: #bbf7d0; background: #f0fdf4; }
+.permission-callout { display: grid; gap: 8px; margin-top: 12px; padding: 12px; border: 1px solid #fde68a; border-radius: 12px; background: #fffbeb; }
+.permission-callout strong { color: #92400e; }
+.permission-callout p { margin: 0; color: var(--text-soft); line-height: 1.45; }
+.permission-callout code { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 7px 8px; border-radius: 8px; background: #fef3c7; color: #92400e; font-size: 11.5px; }
+.permission-callout--blocked { border-color: #fecaca; background: #fff7f7; }
+.permission-callout--blocked strong { color: #991b1b; }
 .human-review-box { display: grid; gap: 9px; margin-top: 14px; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-soft); }
 .brief-editor { min-height: 280px; font-family: "JetBrains Mono", monospace; font-size: 12.5px; }
 .comment-form { display: grid; gap: 9px; margin-bottom: 14px; }

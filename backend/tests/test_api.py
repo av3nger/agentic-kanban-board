@@ -5,6 +5,19 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from app.database import SessionLocal
+from app.models import (
+    AgentRun,
+    AgentRunStatus,
+    AgentType,
+    FindingSeverity,
+    ReviewFinding,
+    WorkflowInterrupt,
+    WorkflowInterruptStatus,
+    WorkItem,
+    WorkItemStatus,
+)
+from app.services import recover_interrupted_workflows
 from app.workflow import (
     _claude_build_command,
     _claude_plan_command,
@@ -12,6 +25,7 @@ from app.workflow import (
     _codex_review_command,
     _completion_message,
     _cto_command,
+    _detect_permission_blocked_output,
 )
 
 
@@ -46,7 +60,8 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
         "--permission-mode",
         "plan",
     ]
-    assert _claude_build_command("prompt")[:-1] == [
+    build_command = _claude_build_command("prompt", worktree_path="/tmp/worktree")
+    assert build_command[:6] == [
         "claude",
         "-p",
         "--model",
@@ -54,6 +69,13 @@ def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypat
         "--effort",
         "high",
     ]
+    assert build_command[build_command.index("--agent") + 1] == "kanban-builder"
+    assert "kanban-builder" in build_command[build_command.index("--agents") + 1]
+    assert build_command[build_command.index("--permission-mode") + 1] == "acceptEdits"
+    assert build_command[build_command.index("--add-dir") + 1] == "/tmp/worktree"
+    assert build_command[build_command.index("--add-dir") + 2] == "--"
+    assert "Edit" in build_command[build_command.index("--allowedTools") + 1]
+    assert build_command[-1] == "prompt"
     assert _codex_plan_review_command("prompt")[:-1] == [
         "codex",
         "exec",
@@ -96,6 +118,12 @@ def test_streamed_process_completion_messages_hide_success_exit_code() -> None:
     assert _completion_message("claude_plan", "Plan", 1) == "Plan failed with exit code 1"
 
 
+def test_permission_blocked_claude_output_is_detected() -> None:
+    output = "Claude reports that no code changes were made because file write/edit operations were blocked."
+
+    assert _detect_permission_blocked_output(output, "") == output
+
+
 def init_git_repo(path: Path) -> None:
     path.mkdir()
     subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True)
@@ -114,6 +142,7 @@ def create_project(client: TestClient, **overrides):
         "name": "Agent Board",
         "repo_path": "/tmp/repo",
         "base_branch": "main",
+        "agent_write_access_enabled": True,
     }
     payload.update(overrides)
     response = client.post("/projects", json=payload)
@@ -135,6 +164,7 @@ def test_project_crud_and_repo_settings(client: TestClient) -> None:
 
     project = create_project(client, repo_path=None, base_branch=None)
     assert project["repo_path"] is None
+    assert project["agent_write_access_enabled"] is True
     assert "project_type" not in project
     assert "worktree_root" not in project
     assert "test_command" not in project
@@ -145,6 +175,22 @@ def test_project_crud_and_repo_settings(client: TestClient) -> None:
     )
     assert update.status_code == 200
     assert update.json()["repo_path"] == "/code/app"
+
+    disabled = client.patch(
+        f"/projects/{project['id']}",
+        json={"agent_write_access_enabled": False},
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["agent_write_access_enabled"] is False
+    assert disabled.json()["agent_write_access_approved_at"] is None
+
+    enabled = client.patch(
+        f"/projects/{project['id']}",
+        json={"agent_write_access_enabled": True},
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["agent_write_access_enabled"] is True
+    assert enabled.json()["agent_write_access_approved_at"] is not None
 
     projects = client.get("/projects")
     assert projects.status_code == 200
@@ -239,6 +285,203 @@ def test_work_item_brief_gate_and_move_rules(client: TestClient) -> None:
 
     done = client.post(f"/work-items/{ticket['id']}/move", json={"status": "done"})
     assert done.status_code == 400
+
+
+def test_move_to_backlog_pauses_active_workflow_and_preserves_resume_checkpoint(
+    client: TestClient,
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: pause safely"})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.status = WorkItemStatus.IN_DEVELOPMENT
+        item.workflow_thread_id = "work-item-test-thread"
+        item.current_agent_status = "Develop · running"
+        db.add(
+            AgentRun(
+                work_item_id=item.id,
+                agent_type=AgentType.CLAUDE,
+                status=AgentRunStatus.RUNNING,
+            )
+        )
+        db.commit()
+
+    moved = client.post(f"/work-items/{ticket['id']}/move", json={"status": "backlog"})
+
+    assert moved.status_code == 200, moved.text
+    payload = moved.json()
+    assert payload["status"] == "backlog"
+    assert payload["current_agent_status"] == "Paused · resume available"
+    assert payload["can_resume_workflow"] is True
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        assert item.workflow_thread_id == "work-item-test-thread"
+        run = db.query(AgentRun).filter(AgentRun.work_item_id == item.id).one()
+        assert run.status == AgentRunStatus.CANCELLED
+
+
+def test_resume_workflow_requires_existing_checkpoint(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: resume"})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    response = client.post(f"/work-items/{ticket['id']}/resume-workflow")
+
+    assert response.status_code == 400
+
+
+def test_resume_workflow_rejects_pending_human_input(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: answer first"})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.status = WorkItemStatus.BLOCKED
+        item.workflow_thread_id = "work-item-test-thread"
+        db.add(
+            WorkflowInterrupt(
+                work_item_id=item.id,
+                workflow_thread_id=item.workflow_thread_id,
+                langgraph_interrupt_id="interrupt-1",
+                interrupt_type="questions",
+                status=WorkflowInterruptStatus.PENDING,
+                payload_json={"questions": ["Which option?"]},
+            )
+        )
+        db.commit()
+
+    response = client.post(f"/work-items/{ticket['id']}/resume-workflow")
+
+    assert response.status_code == 400
+    assert "Answer pending questions" in response.text
+
+
+def test_resume_workflow_queues_checkpoint_continuation(
+    client: TestClient, monkeypatch
+) -> None:
+    calls: list[int] = []
+
+    def fake_continue_workflow(work_item_id: int) -> None:
+        calls.append(work_item_id)
+
+    monkeypatch.setattr("app.main.continue_workflow", fake_continue_workflow)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: continue"})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.status = WorkItemStatus.BLOCKED
+        item.workflow_thread_id = "work-item-test-thread"
+        item.current_agent_status = "Interrupted · resume available"
+        db.commit()
+
+    response = client.post(f"/work-items/{ticket['id']}/resume-workflow")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["work_item"]["status"] == "in_development"
+    assert calls == [ticket["id"]]
+
+
+def test_startup_recovery_marks_stale_runs_resumable(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: recover"})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.status = WorkItemStatus.IN_DEVELOPMENT
+        item.workflow_thread_id = "work-item-test-thread"
+        db.add(
+            AgentRun(
+                work_item_id=item.id,
+                agent_type=AgentType.CLAUDE,
+                status=AgentRunStatus.RUNNING,
+            )
+        )
+        db.commit()
+        recover_interrupted_workflows(db)
+
+    refreshed = client.get(f"/work-items/{ticket['id']}")
+
+    assert refreshed.status_code == 200
+    payload = refreshed.json()
+    assert payload["status"] == "blocked"
+    assert payload["current_agent_status"] == "Interrupted · resume available"
+    assert payload["can_resume_workflow"] is True
+    with SessionLocal() as db:
+        run = db.query(AgentRun).filter(AgentRun.work_item_id == ticket["id"]).one()
+        assert run.status == AgentRunStatus.CANCELLED
+
+
+def test_cancel_agent_run_terminates_tracked_process(client: TestClient) -> None:
+    process = subprocess.Popen(
+        ["python", "-c", "import time; time.sleep(30)"],
+        start_new_session=True,
+    )
+    try:
+        project = create_project(client)
+        ticket = create_ticket(client, project["id"])
+        with SessionLocal() as db:
+            db.add(
+                AgentRun(
+                    work_item_id=ticket["id"],
+                    agent_type=AgentType.CLAUDE,
+                    status=AgentRunStatus.RUNNING,
+                    process_pid=process.pid,
+                )
+            )
+            db.commit()
+            run_id = db.query(AgentRun.id).filter(AgentRun.work_item_id == ticket["id"]).scalar()
+
+        response = client.post(f"/agent-runs/{run_id}/cancel")
+
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "cancelled"
+        process.wait(timeout=5)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def test_cancel_agent_run_marks_checkpointed_ticket_resumable(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.status = WorkItemStatus.IN_DEVELOPMENT
+        item.workflow_thread_id = "work-item-test-thread"
+        db.add(
+            AgentRun(
+                work_item_id=ticket["id"],
+                agent_type=AgentType.CLAUDE,
+                status=AgentRunStatus.RUNNING,
+            )
+        )
+        db.commit()
+        run_id = db.query(AgentRun.id).filter(AgentRun.work_item_id == ticket["id"]).scalar()
+
+    response = client.post(f"/agent-runs/{run_id}/cancel")
+    refreshed = client.get(f"/work-items/{ticket['id']}")
+
+    assert response.status_code == 200, response.text
+    assert refreshed.status_code == 200
+    payload = refreshed.json()
+    assert payload["status"] == "blocked"
+    assert payload["current_agent_status"] == "Cancelled · resume available"
+    assert payload["can_resume_workflow"] is True
 
 
 def test_comments_and_events_are_persisted(client: TestClient) -> None:
@@ -399,6 +642,92 @@ def test_workflow_exposes_pending_human_input_on_board_cards(
     assert board_ticket["pending_human_input"]["type"] == "questions"
     assert board_ticket["pending_human_input"]["questions"] == [
         "Which billing provider should be used?"
+    ]
+
+
+def test_workflow_pauses_for_missing_project_write_permission(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    project = create_project(
+        client,
+        repo_path=str(repo_path),
+        base_branch="main",
+        agent_write_access_enabled=False,
+    )
+    ticket = create_ticket(client, project["id"], title="Needs write permission")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: edit files."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    started = client.post(f"/work-items/{ticket['id']}/start-implementation")
+
+    assert started.status_code == 200, started.text
+    refreshed = client.get(f"/work-items/{ticket['id']}").json()
+    assert refreshed["status"] == "blocked"
+    assert refreshed["current_agent_status"] == "Development · Claude needs write permission"
+    assert refreshed["pending_human_input"]["type"] == "permission_request"
+    assert "isolated worktree" in refreshed["pending_human_input"]["payload_json"]["message"]
+
+
+def test_grant_permissions_resumes_permission_interrupt(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    project = create_project(
+        client,
+        repo_path=str(repo_path),
+        base_branch="main",
+        agent_write_access_enabled=False,
+    )
+    ticket = create_ticket(client, project["id"], title="Grant and continue")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: continue after grant."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    client.post(f"/work-items/{ticket['id']}/start-implementation")
+
+    granted = client.post(f"/work-items/{ticket['id']}/grant-permissions")
+
+    assert granted.status_code == 200, granted.text
+    refreshed = client.get(f"/work-items/{ticket['id']}").json()
+    assert refreshed["pending_human_input"] is None
+    assert refreshed["status"] == "human_review"
+    project_refreshed = client.get(f"/projects/{project['id']}").json()
+    assert project_refreshed["agent_write_access_enabled"] is True
+    assert project_refreshed["agent_write_access_approved_at"] is not None
+
+
+def test_work_item_read_includes_blocking_finding_preview(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    with SessionLocal() as db:
+        db.add(
+            ReviewFinding(
+                work_item_id=ticket["id"],
+                title="Ticket was not implemented",
+                description="No files changed.",
+                severity=FindingSeverity.HIGH,
+                blocking=True,
+                suggested_fix="Grant write access and rerun Claude.",
+            )
+        )
+        db.commit()
+
+    refreshed = client.get(f"/work-items/{ticket['id']}")
+
+    assert refreshed.status_code == 200
+    assert refreshed.json()["open_blocking_finding_preview"] == [
+        {
+            "id": 1,
+            "title": "Ticket was not implemented",
+            "severity": "high",
+            "file_path": None,
+            "suggested_fix": "Grant write access and rerun Claude.",
+        }
     ]
 
 

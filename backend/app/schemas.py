@@ -28,6 +28,7 @@ class ProjectBase(BaseModel):
     description: str | None = None
     repo_path: str | None = None
     base_branch: str | None = None
+    agent_write_access_enabled: bool = False
 
 
 class ProjectCreate(ProjectBase):
@@ -39,10 +40,12 @@ class ProjectUpdate(BaseModel):
     description: str | None = None
     repo_path: str | None = None
     base_branch: str | None = None
+    agent_write_access_enabled: bool | None = None
 
 
 class ProjectRead(ProjectBase, ORMModel):
     id: int
+    agent_write_access_approved_at: datetime | None
     created_at: datetime
     updated_at: datetime
 
@@ -75,6 +78,14 @@ class PendingHumanInputRead(BaseModel):
     questions: list[str] = Field(default_factory=list)
     payload_json: dict[str, Any] | None = None
     created_at: datetime
+
+
+class BlockingFindingPreviewRead(ORMModel):
+    id: int
+    title: str
+    severity: FindingSeverity
+    file_path: str | None = None
+    suggested_fix: str | None = None
 
 
 class WorkItemBase(BaseModel):
@@ -118,6 +129,8 @@ class WorkItemRead(WorkItemBase, ORMModel):
     review_finding_count: int = 0
     blocking_decision_count: int = 0
     open_blocking_finding_count: int = 0
+    open_blocking_finding_preview: list[BlockingFindingPreviewRead] = Field(default_factory=list)
+    can_resume_workflow: bool = False
     pending_human_input: PendingHumanInputRead | None = None
 
 
@@ -154,6 +167,7 @@ class AgentRunRead(ORMModel):
     input_json: dict[str, Any] | None
     output_json: dict[str, Any] | None
     error_text: str | None
+    process_pid: int | None
     started_at: datetime | None
     completed_at: datetime | None
     created_at: datetime
