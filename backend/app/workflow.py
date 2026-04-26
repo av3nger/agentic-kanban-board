@@ -652,8 +652,59 @@ def _normal_plan_review(raw: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
-def _plan_has_questions(plan: dict[str, Any] | None) -> bool:
-    return bool(_as_string_list((plan or {}).get("questions_for_user")))
+def _normalized_question_key(question: Any) -> str:
+    return " ".join(str(question).strip().split()).casefold()
+
+
+def _answered_question_keys(db: Session, work_item_id: int) -> set[str]:
+    interrupts = db.scalars(
+        select(WorkflowInterrupt).where(
+            WorkflowInterrupt.work_item_id == work_item_id,
+            WorkflowInterrupt.interrupt_type == "questions",
+            WorkflowInterrupt.status == WorkflowInterruptStatus.ANSWERED,
+        )
+    ).all()
+    answered: set[str] = set()
+    for workflow_interrupt in interrupts:
+        payload = workflow_interrupt.payload_json if isinstance(workflow_interrupt.payload_json, dict) else {}
+        for question in _as_string_list(payload.get("questions")):
+            key = _normalized_question_key(question)
+            if key:
+                answered.add(key)
+    return answered
+
+
+def _dedupe_unanswered_questions(
+    questions: list[str], answered_question_keys: set[str] | None = None
+) -> list[str]:
+    answered_question_keys = answered_question_keys or set()
+    seen: set[str] = set()
+    unanswered: list[str] = []
+    for question in questions:
+        key = _normalized_question_key(question)
+        if not key or key in answered_question_keys or key in seen:
+            continue
+        seen.add(key)
+        unanswered.append(question)
+    return unanswered
+
+
+def _questions_for_human_input(
+    plan: dict[str, Any],
+    review: dict[str, Any],
+    answered_question_keys: set[str] | None = None,
+) -> list[str]:
+    questions = [*plan.get("questions_for_user", []), *review.get("questions_for_user", [])]
+    questions = [str(question).strip() for question in questions if str(question).strip()]
+    if not questions and review.get("verdict") in {"needs_user", "unsafe"}:
+        questions = [review.get("summary") or "Codex marked the plan as unsafe or needing user input."]
+    return _dedupe_unanswered_questions(questions, answered_question_keys)
+
+
+def _plan_has_questions(
+    plan: dict[str, Any] | None, answered_question_keys: set[str] | None = None
+) -> bool:
+    return bool(_questions_for_human_input(plan or {}, {}, answered_question_keys))
 
 
 def _plan_is_actionable(plan: dict[str, Any] | None) -> bool:
@@ -664,27 +715,30 @@ def _plan_review_allows_development(review: dict[str, Any] | None) -> bool:
     return bool(review) and review.get("verdict") == "ok"
 
 
-def _plan_review_needs_user(review: dict[str, Any] | None) -> bool:
-    verdict = (review or {}).get("verdict")
-    return verdict in {"needs_user", "unsafe"} or bool(
-        _as_string_list((review or {}).get("questions_for_user"))
-    )
+def _plan_review_needs_user(
+    review: dict[str, Any] | None, answered_question_keys: set[str] | None = None
+) -> bool:
+    return bool(_questions_for_human_input({}, review or {}, answered_question_keys))
 
 
-def _development_gate_override(state: WorkflowState) -> tuple[str, str] | None:
+def _development_gate_override(
+    state: WorkflowState, answered_question_keys: set[str] | None = None
+) -> tuple[str, str] | None:
     plan = state.get("plan") or {}
     review = state.get("plan_review") or {}
     if not plan:
         return "plan", "Guardrail requires a plan before downstream work."
     if not _plan_is_actionable(plan):
-        if _plan_has_questions(plan) or state.get("questions_pending"):
+        if _plan_has_questions(plan, answered_question_keys):
             return "ask_user", "Guardrail requires answers before the plan can become actionable."
         return "plan", "Guardrail requires an actionable plan before downstream work."
     if not review:
         return "plan_review", "Guardrail requires plan review before implementation."
     if not _plan_review_allows_development(review):
-        if _plan_review_needs_user(review):
+        if _plan_review_needs_user(review, answered_question_keys):
             return "ask_user", "Guardrail requires user input before implementation."
+        if review.get("verdict") in {"needs_user", "unsafe"}:
+            return "plan", "Guardrail requires replanning after human input before implementation."
         if review.get("verdict") == "revise":
             return "plan", "Guardrail requires plan revision before implementation."
         return "plan_review", "Guardrail requires an approved plan review before implementation."
@@ -1024,21 +1078,18 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
 
 
 def route_after_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any], review: dict[str, Any]) -> bool:
-    questions = [*plan.get("questions_for_user", []), *review.get("questions_for_user", [])]
-    if not questions and review.get("verdict") not in {"needs_user", "unsafe"}:
+    questions = _questions_for_human_input(plan, review, _answered_question_keys(db, work_item.id))
+    if not questions:
         create_graph_event(
             db,
             work_item.id,
             "questions",
             GRAPH_NODES["questions"],
             "skipped",
-            "No user questions; continuing to development",
+            "No unanswered user questions; continuing to development",
             severity=EventSeverity.SUCCESS,
         )
         return True
-
-    if not questions:
-        questions = [review.get("summary") or "Codex marked the plan as unsafe or needing user input."]
     body = "Agents need your input before development continues:\n\n" + "\n".join(
         f"- {question}" for question in questions
     )
@@ -1076,14 +1127,6 @@ def route_after_plan_review(db: Session, work_item: WorkItem, plan: dict[str, An
         current_agent_status="Development · waiting for your answer",
     )
     return False
-
-
-def _questions_for_human_input(plan: dict[str, Any], review: dict[str, Any]) -> list[str]:
-    questions = [*plan.get("questions_for_user", []), *review.get("questions_for_user", [])]
-    questions = [str(question).strip() for question in questions if str(question).strip()]
-    if not questions and review.get("verdict") in {"needs_user", "unsafe"}:
-        questions = [review.get("summary") or "Codex marked the plan as unsafe or needing user input."]
-    return questions
 
 
 def run_claude(
@@ -2000,6 +2043,7 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
             return {**state, "guarded_action": "end", "blocked": True}
 
         action = _normal_cto_action(state.get("action"))
+        answered_question_keys = _answered_question_keys(db, work_item.id)
         reason = "CTO action allowed."
         if int(state.get("step_count", 0)) > 40:
             action = "block"
@@ -2015,18 +2059,20 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
                 action = "plan"
                 reason = "Guardrail requires a plan before plan review."
             elif not _plan_is_actionable(state.get("plan")):
-                if _plan_has_questions(state.get("plan")) or state.get("questions_pending"):
+                if _plan_has_questions(state.get("plan"), answered_question_keys):
                     action = "ask_user"
                     reason = "Guardrail requires answers before the plan can be reviewed."
                 else:
                     action = "plan"
                     reason = "Guardrail requires an actionable plan before plan review."
         elif action in DEVELOPMENT_GATED_ACTIONS:
-            override = _development_gate_override(state)
+            override = _development_gate_override(state, answered_question_keys)
             if override is not None:
                 action, reason = override
-        elif action == "ask_user" and not state.get("questions_pending"):
-            override = _development_gate_override(state)
+        elif action == "ask_user" and not _questions_for_human_input(
+            state.get("plan") or {}, state.get("plan_review") or {}, answered_question_keys
+        ):
+            override = _development_gate_override(state, answered_question_keys)
             if override is not None:
                 action, reason = override
             else:
@@ -2141,19 +2187,25 @@ def plan_review_node(state: WorkflowState) -> WorkflowState:
         if work_item is None:
             return {**state, "blocked": True, "block_reason": "Work item not found"}
         review = run_codex_plan_review(db, work_item, state.get("plan") or {})
-        questions_pending = bool(state.get("questions_pending")) or bool(review.get("questions_for_user")) or review.get("verdict") in {"needs_user", "unsafe"}
+        questions_pending = bool(
+            _questions_for_human_input(
+                state.get("plan") or {},
+                review,
+                _answered_question_keys(db, work_item.id),
+            )
+        )
         return {**state, "plan_review": review, "questions_pending": questions_pending}
 
 
 def questions_node(state: WorkflowState) -> WorkflowState:
     plan = state.get("plan") or {}
     review = state.get("plan_review") or {}
-    questions = _questions_for_human_input(plan, review)
-    if not questions:
-        with SessionLocal() as db:
-            work_item = db.get(WorkItem, state["work_item_id"])
-            if work_item is None:
-                return {**state, "blocked": True, "block_reason": "Work item not found"}
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        questions = _questions_for_human_input(plan, review, _answered_question_keys(db, work_item.id))
+        if not questions:
             create_graph_event(
                 db,
                 work_item.id,
@@ -2163,7 +2215,7 @@ def questions_node(state: WorkflowState) -> WorkflowState:
                 "No user questions; continuing to development",
                 severity=EventSeverity.SUCCESS,
             )
-        return {**state, "questions_pending": False}
+            return {**state, "questions_pending": False}
 
     answer = interrupt(
         {

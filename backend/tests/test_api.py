@@ -29,6 +29,7 @@ from app.models import (
 )
 from app.services import recover_interrupted_workflows
 from app.workflow import (
+    _answered_question_keys,
     _claude_build_command,
     _claude_plan_command,
     _codex_plan_review_command,
@@ -36,7 +37,9 @@ from app.workflow import (
     _completion_message,
     _cto_command,
     _detect_permission_blocked_output,
+    _questions_for_human_input,
     guardrails_node,
+    plan_review_node,
     run_claude_plan,
     run_codex_plan_review,
 )
@@ -949,6 +952,111 @@ def test_workflow_pauses_for_plan_questions(client: TestClient, tmp_path: Path, 
         event for event in events if event["payload_json"] and event["payload_json"].get("node_id") == "questions"
     ]
     assert question_events[-1]["event_type"] == "graph_node_started"
+
+
+def test_questions_for_human_input_filters_previously_answered_questions(
+    client: TestClient,
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Ask only new questions")
+    with SessionLocal() as db:
+        db.add(
+            WorkflowInterrupt(
+                work_item_id=ticket["id"],
+                workflow_thread_id="thread-1",
+                langgraph_interrupt_id="interrupt-1",
+                interrupt_type="questions",
+                status=WorkflowInterruptStatus.ANSWERED,
+                payload_json={"questions": ["  Which   billing provider should be used? "]},
+                response_json={"answer": "Use Stripe."},
+            )
+        )
+        db.commit()
+
+        questions = _questions_for_human_input(
+            {
+                "questions_for_user": [
+                    "Which billing provider should be used?",
+                    "Which launch region should be first?",
+                ]
+            },
+            {"questions_for_user": ["Which launch region should be first?"]},
+            _answered_question_keys(db, ticket["id"]),
+        )
+
+    assert questions == ["Which launch region should be first?"]
+
+
+def test_answered_fallback_review_question_is_not_reasked(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Do not repeat review summary")
+    with SessionLocal() as db:
+        db.add(
+            WorkflowInterrupt(
+                work_item_id=ticket["id"],
+                workflow_thread_id="thread-1",
+                langgraph_interrupt_id="interrupt-1",
+                interrupt_type="questions",
+                status=WorkflowInterruptStatus.ANSWERED,
+                payload_json={"questions": ["Codex needs clarification before implementation."]},
+                response_json={"answer": "Proceed with option A."},
+            )
+        )
+        db.commit()
+
+        questions = _questions_for_human_input(
+            {"questions_for_user": []},
+            {
+                "verdict": "needs_user",
+                "summary": "Codex needs clarification before implementation.",
+                "questions_for_user": [],
+            },
+            _answered_question_keys(db, ticket["id"]),
+        )
+
+    assert questions == []
+
+
+def test_plan_review_node_does_not_keep_answered_questions_pending(
+    client: TestClient, monkeypatch
+) -> None:
+    def fake_run_codex_plan_review(*args):
+        return {
+            "verdict": "ok",
+            "summary": "Plan is fine after the answer.",
+            "questions_for_user": ["Which billing provider should be used?"],
+        }
+
+    monkeypatch.setattr("app.workflow.run_codex_plan_review", fake_run_codex_plan_review)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Answered review question")
+    with SessionLocal() as db:
+        db.add(
+            WorkflowInterrupt(
+                work_item_id=ticket["id"],
+                workflow_thread_id="thread-1",
+                langgraph_interrupt_id="interrupt-1",
+                interrupt_type="questions",
+                status=WorkflowInterruptStatus.ANSWERED,
+                payload_json={"questions": ["Which billing provider should be used?"]},
+                response_json={"answer": "Use Stripe."},
+            )
+        )
+        db.commit()
+
+    updated = plan_review_node(
+        {
+            "work_item_id": ticket["id"],
+            "plan": {
+                "summary": "Plan",
+                "steps": ["Implement the selected billing provider"],
+                "questions_for_user": ["Which billing provider should be used?"],
+            },
+            "questions_pending": False,
+        }
+    )
+
+    assert updated["questions_pending"] is False
 
 
 def test_workflow_exposes_pending_human_input_on_board_cards(
