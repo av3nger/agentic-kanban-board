@@ -20,6 +20,7 @@ from app.models import (
     AgentRun,
     AgentRunStatus,
     AgentType,
+    EventSeverity,
     FindingSeverity,
     ReviewFinding,
     WorkflowInterrupt,
@@ -275,6 +276,57 @@ def test_cli_agent_runner_parses_claude_stream_output(client: TestClient, tmp_pa
             .all()
         ]
         assert 'Claude completed: {"summary":"done"}' in messages
+
+
+def test_cli_agent_runner_does_not_persist_low_level_claude_stream_spam(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    script = """
+import json
+events = [
+    {"type": "system", "subtype": "hook_started", "hook_event": "PreToolUse"},
+    {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Read", "input": {"file_path": "app.py"}}]}},
+    {"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+    {"type": "system", "subtype": "hook_response", "hook_event": "PostToolUse"},
+    {"type": "result", "result": "{\\\"summary\\\":\\\"done\\\"}"},
+]
+for event in events:
+    print(json.dumps(event))
+"""
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        runner = CliAgentRunner(no_output_timeout=1)
+        result = runner.run(
+            db,
+            item,
+            AgentRunRequest(
+                node_id="claude_development",
+                node_label="Develop",
+                command=[sys.executable, "-c", script],
+                cwd=tmp_path,
+                agent_run_id=None,
+                timeout=10,
+                parse_claude_stream=True,
+                redact_command_last_arg=False,
+            ),
+        )
+
+        assert result.structured_output == '{"summary":"done"}'
+        messages = [
+            event.message
+            for event in db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
+            .all()
+        ]
+
+    assert 'Claude completed: {"summary":"done"}' in messages
+    assert all("hook event" not in message for message in messages)
+    assert all("received tool result" not in message for message in messages)
+    assert all("Claude used" not in message for message in messages)
 
 
 def init_git_repo(path: Path) -> None:
@@ -656,6 +708,80 @@ def test_comments_and_events_are_persisted(client: TestClient) -> None:
     refreshed = client.get(f"/work-items/{ticket['id']}")
     assert refreshed.json()["latest_event_summary"] == "Ticket created"
     assert refreshed.json()["comment_count"] == 1
+
+
+def test_event_list_hides_low_level_claude_spam_by_default(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    with SessionLocal() as db:
+        db.add_all(
+            [
+                AgentEvent(
+                    work_item_id=ticket["id"],
+                    event_type="graph_node_output",
+                    severity=EventSeverity.INFO,
+                    message="Claude hook event: hook_started",
+                    payload_json={"node_id": "claude_development", "status": "output"},
+                ),
+                AgentEvent(
+                    work_item_id=ticket["id"],
+                    event_type="graph_node_output",
+                    severity=EventSeverity.INFO,
+                    message="Claude used Read",
+                    payload_json={"node_id": "claude_development", "status": "output"},
+                ),
+                AgentEvent(
+                    work_item_id=ticket["id"],
+                    event_type="graph_node_output",
+                    severity=EventSeverity.INFO,
+                    message='Claude completed: {"summary":"done"}',
+                    payload_json={"node_id": "claude_development", "status": "output"},
+                ),
+            ]
+        )
+        db.commit()
+
+    default_events = client.get(f"/work-items/{ticket['id']}/events").json()
+    debug_events = client.get(f"/work-items/{ticket['id']}/events?include_debug=true").json()
+
+    assert "Claude hook event: hook_started" not in [event["message"] for event in default_events]
+    assert "Claude used Read" not in [event["message"] for event in default_events]
+    assert 'Claude completed: {"summary":"done"}' in [event["message"] for event in default_events]
+    assert "Claude hook event: hook_started" in [event["message"] for event in debug_events]
+
+
+def test_project_event_stream_hides_low_level_claude_spam_by_default(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    with SessionLocal() as db:
+        db.add(
+            AgentEvent(
+                work_item_id=ticket["id"],
+                event_type="graph_node_output",
+                severity=EventSeverity.INFO,
+                message="Claude hook event: hook_started",
+                payload_json={"node_id": "claude_development", "status": "output"},
+            )
+        )
+        db.add(
+            AgentEvent(
+                work_item_id=ticket["id"],
+                event_type="graph_node_completed",
+                severity=EventSeverity.SUCCESS,
+                message="Implementation complete",
+                payload_json={"node_id": "claude_development", "status": "success"},
+            )
+        )
+        db.commit()
+
+    response = client.get(
+        f"/projects/{project['id']}/events/stream?once=true",
+        headers={"Last-Event-ID": "0"},
+    )
+
+    assert response.status_code == 200
+    assert "Claude hook event" not in response.text
+    assert "Implementation complete" in response.text
 
 
 def test_project_event_stream_replays_events_after_last_event_id(client: TestClient) -> None:

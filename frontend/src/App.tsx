@@ -86,9 +86,12 @@ interface ExecutionTraceStep {
   agentRunId: number | null
   label: string
   description: string
+  attemptNumber: number
   status: ExecutionNodeStatus
   message: string
   output: string[]
+  routeNotes: string[]
+  repeatCount: number
   startedAt: string | null
   completedAt: string | null
 }
@@ -1495,7 +1498,7 @@ function RunProgress({ trace }: { trace: ExecutionTraceStep[] }) {
   return (
     <>
       <div className="trace-summary">
-        <HeroSignal label="Visited" value={trace.length.toString()} />
+        <HeroSignal label="Visible Steps" value={trace.length.toString()} />
         <HeroSignal label="Completed" value={completed.toString()} />
         <HeroSignal label="Running" value={running.toString()} />
         <HeroSignal label="Failed" value={failed.toString()} danger={failed > 0} />
@@ -1705,6 +1708,9 @@ const FRIENDLY_COMPLETION_MESSAGES: Record<string, string> = {
   agent_review: 'Review complete',
 }
 
+const CONTROL_PLANE_NODES = new Set(['cto_decision', 'guardrails'])
+const COLLAPSIBLE_REPEAT_NODES = new Set(['collect_file_changes'])
+
 function messageForNode(trace: ExecutionTraceStep[], nodeId: string) {
   const message = latestStepForNode(trace, nodeId)?.message ?? ''
   if (/ completed with exit code 0$/i.test(message)) {
@@ -1721,6 +1727,46 @@ function humanizeNodeId(nodeId: string) {
   return nodeId
     .replace(/_/g, ' ')
     .replace(/\b\w/g, (letter) => letter.toUpperCase())
+}
+
+function compactRouteMessage(message: string) {
+  const match = message.match(/^Guardrails routed to `([^`]+)`\.\s*(.*)$/)
+  if (!match) return null
+  const target = humanizeNodeId(match[1])
+  const reason = match[2]?.trim()
+  if (!reason || reason === 'CTO action allowed.') return `Routed to ${target}`
+  return `Routed to ${target} · ${reason}`
+}
+
+function routeNoteForControlEvent(event: AgentEvent, payload: NonNullable<ReturnType<typeof graphPayload>>) {
+  if (payload.node_id !== 'guardrails' || payload.status !== 'success') return null
+  return compactRouteMessage(event.message)
+}
+
+function shouldPromoteOutputMessage(message: string, chunk: string | undefined) {
+  const trimmed = message.trim()
+  if (!trimmed) return false
+  if (trimmed.length > 180 || trimmed.includes('\n')) return false
+  if (chunk && chunk.length > 1000) return false
+  if (trimmed.startsWith('Running `')) return false
+  return true
+}
+
+function appendTraceOutput(step: ExecutionTraceStep, chunk: string | undefined) {
+  if (!chunk) return
+  const displayChunk = chunk.length > 3000 ? `${chunk.slice(0, 3000)}\n...[truncated]` : chunk
+  step.output = [...step.output, displayChunk].slice(-4)
+}
+
+function addRouteNotes(step: ExecutionTraceStep, routeNotes: string[]) {
+  if (routeNotes.length === 0) return
+  const seen = new Set(step.routeNotes)
+  for (const note of routeNotes) {
+    if (!seen.has(note)) {
+      seen.add(note)
+      step.routeNotes.push(note)
+    }
+  }
 }
 
 function graphPayload(event: AgentEvent) {
@@ -1754,6 +1800,7 @@ function createTraceStep(
   event: AgentEvent,
   payload: NonNullable<ReturnType<typeof graphPayload>>,
   status: ExecutionNodeStatus,
+  attemptNumber: number,
 ): ExecutionTraceStep {
   const metadata = metadataForNode(payload)
   return {
@@ -1762,9 +1809,12 @@ function createTraceStep(
     agentRunId: event.agent_run_id,
     label: metadata.label,
     description: metadata.description,
+    attemptNumber,
     status,
     message: event.message,
     output: [],
+    routeNotes: [],
+    repeatCount: 1,
     startedAt: status === 'running' ? event.created_at : null,
     completedAt: status === 'success' || status === 'error' || status === 'skipped' ? event.created_at : null,
   }
@@ -1781,15 +1831,57 @@ function latestOpenTraceStep(trace: ExecutionTraceStep[], nodeId: string, agentR
 function buildExecutionTrace(events: AgentEvent[]): ExecutionTraceStep[] {
   const trace: ExecutionTraceStep[] = []
   const activeSteps = new Map<string, ExecutionTraceStep>()
+  const latestStepsByEpisode = new Map<string, ExecutionTraceStep>()
+  const episodeCountsByNode = new Map<string, number>()
+  let pendingRouteNotes: string[] = []
 
   for (const event of [...events].sort((a, b) => a.id - b.id)) {
     const payload = graphPayload(event)
     if (!payload) continue
+
+    if (CONTROL_PLANE_NODES.has(payload.node_id)) {
+      const routeNote = routeNoteForControlEvent(event, payload)
+      if (routeNote) pendingRouteNotes = [...pendingRouteNotes, routeNote]
+      continue
+    }
+
     const activeKey = traceStepKey(payload.node_id, event.agent_run_id)
 
     if (payload.status === 'running') {
-      const step = createTraceStep(event, payload, 'running')
+      const existingStep = activeSteps.get(activeKey)
+      if (existingStep) {
+        addRouteNotes(existingStep, pendingRouteNotes)
+        pendingRouteNotes = []
+        if (!existingStep.message || shouldPromoteOutputMessage(event.message, payload.chunk)) {
+          existingStep.message = event.message
+        }
+        if (!existingStep.startedAt) existingStep.startedAt = event.created_at
+        continue
+      }
+
+      const previousStep = trace[trace.length - 1]
+      if (
+        previousStep &&
+        COLLAPSIBLE_REPEAT_NODES.has(payload.node_id) &&
+        previousStep.nodeId === payload.node_id &&
+        previousStep.status === 'success'
+      ) {
+        previousStep.repeatCount += 1
+        previousStep.completedAt = null
+        previousStep.status = 'running'
+        addRouteNotes(previousStep, pendingRouteNotes)
+        pendingRouteNotes = []
+        activeSteps.set(activeKey, previousStep)
+        continue
+      }
+
+      const attemptNumber = (episodeCountsByNode.get(payload.node_id) ?? 0) + 1
+      episodeCountsByNode.set(payload.node_id, attemptNumber)
+      const step = createTraceStep(event, payload, 'running', attemptNumber)
+      addRouteNotes(step, pendingRouteNotes)
+      pendingRouteNotes = []
       activeSteps.set(activeKey, step)
+      latestStepsByEpisode.set(activeKey, step)
       trace.push(step)
       continue
     }
@@ -1797,21 +1889,49 @@ function buildExecutionTrace(events: AgentEvent[]): ExecutionTraceStep[] {
     const existingStep = activeSteps.get(activeKey) ?? latestOpenTraceStep(trace, payload.node_id, event.agent_run_id)
 
     if (payload.status === 'output') {
-      const step = existingStep ?? createTraceStep(event, payload, 'running')
-      step.message = event.message
-      if (payload.chunk) step.output = [...step.output, payload.chunk].slice(-8)
+      let step = existingStep
+      if (!step) {
+        const attemptNumber = (episodeCountsByNode.get(payload.node_id) ?? 0) + 1
+        episodeCountsByNode.set(payload.node_id, attemptNumber)
+        step = createTraceStep(event, payload, 'running', attemptNumber)
+      }
+      addRouteNotes(step, pendingRouteNotes)
+      pendingRouteNotes = []
+      if (shouldPromoteOutputMessage(event.message, payload.chunk)) step.message = event.message
+      appendTraceOutput(step, payload.chunk)
       if (!existingStep) {
         activeSteps.set(activeKey, step)
+        latestStepsByEpisode.set(activeKey, step)
         trace.push(step)
       }
       continue
     }
 
-    const step = existingStep ?? createTraceStep(event, payload, payload.status)
+    let step = existingStep
+    if (!step) {
+      const latestStep = latestStepsByEpisode.get(activeKey)
+      if (
+        latestStep &&
+        latestStep.completedAt &&
+        latestStep.status === payload.status &&
+        latestStep.message === event.message
+      ) {
+        step = latestStep
+      }
+    }
+    if (!step) {
+      const attemptNumber = (episodeCountsByNode.get(payload.node_id) ?? 0) + 1
+      episodeCountsByNode.set(payload.node_id, attemptNumber)
+      step = createTraceStep(event, payload, payload.status, attemptNumber)
+    }
+    addRouteNotes(step, pendingRouteNotes)
+    pendingRouteNotes = []
     step.status = payload.status
     step.message = event.message
     step.completedAt = event.created_at
-    if (!existingStep) trace.push(step)
+    appendTraceOutput(step, payload.chunk)
+    if (!existingStep && !trace.includes(step)) trace.push(step)
+    latestStepsByEpisode.set(activeKey, step)
     activeSteps.delete(activeKey)
   }
 
@@ -1821,10 +1941,10 @@ function buildExecutionTrace(events: AgentEvent[]): ExecutionTraceStep[] {
 function executionSummaryFromTrace(trace: ExecutionTraceStep[]) {
   if (trace.length === 0) return 'No trace yet'
   const running = [...trace].reverse().find((step) => step.status === 'running')
-  if (running) return `${running.label} running`
+  if (running) return `${executionStepLabel(running)} running`
   const failed = [...trace].reverse().find((step) => step.status === 'error')
-  if (failed) return `${failed.label} failed`
-  return `${trace.length} visited`
+  if (failed) return `${executionStepLabel(failed)} failed`
+  return `${trace.length} visible steps`
 }
 
 function executionTime(step: ExecutionTraceStep) {
@@ -1832,6 +1952,10 @@ function executionTime(step: ExecutionTraceStep) {
   if (step.startedAt) return `Started ${formatDate(step.startedAt)}`
   if (step.completedAt) return `Recorded ${formatDate(step.completedAt)}`
   return 'Recorded'
+}
+
+function executionStepLabel(step: ExecutionTraceStep) {
+  return step.attemptNumber > 1 ? `${step.label} #${step.attemptNumber}` : step.label
 }
 
 function AgentExecutionTrace({ trace }: { trace: ExecutionTraceStep[] }) {
@@ -1849,12 +1973,18 @@ function AgentExecutionTrace({ trace }: { trace: ExecutionTraceStep[] }) {
           <div className="execution-node__card">
             <div className="execution-node__head">
               <div>
-                <strong>{step.label}</strong>
+                <strong>{executionStepLabel(step)}</strong>
                 <p>{step.description}</p>
               </div>
               <span className="execution-status">{step.status}</span>
             </div>
+            {step.routeNotes.length > 0 && (
+              <div className="execution-route-notes">
+                {step.routeNotes.map((note) => <span key={note}>{note}</span>)}
+              </div>
+            )}
             <div className="execution-node__message">{step.message}</div>
+            {step.repeatCount > 1 && <div className="execution-repeat">Repeated {step.repeatCount} times</div>}
             {step.output.length > 0 && (
               <details className="execution-output">
                 <summary>{step.status === 'running' ? 'Live output' : 'Output'}</summary>

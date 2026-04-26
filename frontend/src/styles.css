@@ -603,6 +603,16 @@ code, pre, .ticket-id, .workspace-chip { font-family: "JetBrains Mono", ui-monos
 .execution-node__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .execution-node__head strong { display: block; letter-spacing: -0.015em; }
 .execution-node__head p { margin: 3px 0 0; color: var(--text-muted); font-size: 12px; line-height: 1.35; }
+.execution-route-notes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.execution-route-notes span {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #fff;
+  color: var(--text-muted);
+  padding: 3px 8px;
+  font-size: 10.5px;
+  font-weight: 800;
+}
 .execution-status {
   border-radius: 999px;
   border: 1px solid var(--border);
@@ -615,6 +625,7 @@ code, pre, .ticket-id, .workspace-chip { font-family: "JetBrains Mono", ui-monos
   letter-spacing: 0.06em;
 }
 .execution-node__message { margin-top: 9px; color: var(--text-soft); line-height: 1.45; white-space: pre-wrap; }
+.execution-repeat { margin-top: 7px; color: var(--text-muted); font-size: 11px; font-weight: 800; }
 .execution-node__time { margin-top: 8px; color: var(--text-muted); font-size: 11px; }
 .execution-node--running .execution-node__index { background: var(--accent); color: #fff; animation: pulse-node 1.3s ease-in-out infinite; }
 .execution-node--running .execution-node__card { border-color: rgba(79, 70, 229, 0.35); box-shadow: 0 0 0 1px rgba(79, 70, 229, 0.08); }

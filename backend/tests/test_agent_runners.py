@@ -14,14 +14,22 @@ def test_parse_claude_stream_result_event_exposes_final_text() -> None:
     assert event.payload["claude_event_type"] == "result"
 
 
-def test_parse_claude_stream_assistant_tool_use_event() -> None:
-    event = parse_claude_stream_event(
+def test_parse_claude_stream_suppresses_low_level_tool_use_event() -> None:
+    assert parse_claude_stream_event(
         '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"app.py"}}]}}'
-    )
+    ) is None
 
-    assert event is not None
-    assert event.message == "Claude used Edit"
-    assert event.payload["tool_names"] == ["Edit"]
+
+def test_parse_claude_stream_suppresses_hook_event() -> None:
+    assert parse_claude_stream_event(
+        '{"type":"system","subtype":"hook_started","hook_event":"PreToolUse"}'
+    ) is None
+
+
+def test_parse_claude_stream_suppresses_tool_result_event() -> None:
+    assert parse_claude_stream_event(
+        '{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}'
+    ) is None
 
 
 def test_parse_claude_stream_ignores_malformed_lines() -> None:

@@ -186,8 +186,28 @@ def _last_event_id_from_request(request: Request) -> int | None:
         return 0
 
 
+def _is_low_level_claude_debug_event(event: AgentEvent) -> bool:
+    if event.event_type != "graph_node_output":
+        return False
+    return (
+        event.message.startswith("Claude hook event:")
+        or event.message.startswith("Claude used ")
+        or event.message == "Claude received tool result"
+        or event.message.startswith("Claude stream event:")
+    )
+
+
+def _event_visible_by_default(event: AgentEvent, include_debug: bool) -> bool:
+    return include_debug or not _is_low_level_claude_debug_event(event)
+
+
 @app.get("/projects/{project_id}/events/stream")
-async def stream_project_events(project_id: int, request: Request, once: bool = False) -> StreamingResponse:
+async def stream_project_events(
+    project_id: int,
+    request: Request,
+    once: bool = False,
+    include_debug: bool = False,
+) -> StreamingResponse:
     with SessionLocal() as db:
         get_project_or_404(db, project_id)
 
@@ -214,6 +234,8 @@ async def stream_project_events(project_id: int, request: Request, once: bool = 
                 ).all()
                 for event in events:
                     last_id = event.id
+                    if not _event_visible_by_default(event, include_debug):
+                        continue
                     data = AgentEventRead.model_validate(event).model_dump_json()
                     yield f"id: {event.id}\nevent: agent_event\ndata: {data}\n\n"
                 if once:
@@ -520,17 +542,26 @@ def add_comment(work_item_id: int, payload: CommentCreate, db: Session = Depends
 
 
 @app.get("/work-items/{work_item_id}/events", response_model=list[AgentEventRead])
-def list_events(work_item_id: int, db: Session = Depends(get_db)) -> list[AgentEvent]:
+def list_events(
+    work_item_id: int,
+    include_debug: bool = False,
+    db: Session = Depends(get_db),
+) -> list[AgentEvent]:
     get_work_item_or_404(db, work_item_id)
-    return list(
+    events = list(
         db.scalars(
             select(AgentEvent).where(AgentEvent.work_item_id == work_item_id).order_by(AgentEvent.created_at)
         ).all()
     )
+    return [event for event in events if _event_visible_by_default(event, include_debug)]
 
 
 @app.get("/work-items/{work_item_id}/events/stream")
-async def stream_events(work_item_id: int, request: Request) -> StreamingResponse:
+async def stream_events(
+    work_item_id: int,
+    request: Request,
+    include_debug: bool = False,
+) -> StreamingResponse:
     async def event_generator():
         last_id = 0
         with SessionLocal() as db:
@@ -545,6 +576,8 @@ async def stream_events(work_item_id: int, request: Request) -> StreamingRespons
                 ).all()
                 for event in events:
                     last_id = event.id
+                    if not _event_visible_by_default(event, include_debug):
+                        continue
                     data = AgentEventRead.model_validate(event).model_dump_json()
                     yield f"id: {event.id}\nevent: agent_event\ndata: {data}\n\n"
                 await asyncio.sleep(1)

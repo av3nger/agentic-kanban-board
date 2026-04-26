@@ -154,16 +154,7 @@ def parse_claude_stream_event(line: str) -> ClaudeStreamEvent | None:
         tool_blocks = [block for block in blocks if block.get("type") == "tool_use"]
         tool_names = [str(block.get("name") or "tool") for block in tool_blocks]
         if tool_names:
-            payload["tool_names"] = tool_names
-            payload["tool_inputs"] = [
-                {"name": name, "input": _json_preview(block.get("input"))}
-                for name, block in zip(tool_names, tool_blocks, strict=False)
-            ]
-            return ClaudeStreamEvent(
-                message=f"Claude used {', '.join(tool_names)}",
-                payload=payload,
-                current_agent_status=f"Claude · using {tool_names[0]}",
-            )
+            return None
         if texts:
             assistant_text = "\n".join(texts)
             payload["text"] = _truncate(assistant_text, 2000)
@@ -179,12 +170,7 @@ def parse_claude_stream_event(line: str) -> ClaudeStreamEvent | None:
         blocks = _content_blocks(message.get("content"))
         result_blocks = [block for block in blocks if block.get("type") == "tool_result"]
         if result_blocks:
-            payload["tool_result_count"] = len(result_blocks)
-            return ClaudeStreamEvent(
-                message="Claude received tool result",
-                payload=payload,
-                current_agent_status="Claude · received tool result",
-            )
+            return None
 
     if event_type == "result":
         result_text = str(event.get("result") or "").strip() or None
@@ -205,11 +191,7 @@ def parse_claude_stream_event(line: str) -> ClaudeStreamEvent | None:
         )
 
     if "hook" in event_type.lower() or "hook" in str(subtype or "").lower():
-        return ClaudeStreamEvent(
-            message=f"Claude hook event: {subtype or event_type}",
-            payload=payload,
-            current_agent_status="Claude · hook event",
-        )
+        return None
 
     return ClaudeStreamEvent(
         message=f"Claude stream event: {subtype or event_type}",
