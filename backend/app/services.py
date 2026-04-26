@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 import time
@@ -602,8 +603,127 @@ def recover_interrupted_workflows(db: Session) -> None:
         )
 
 
+def _reset_git_command(repo_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=repo_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def _reset_failure(message: str) -> HTTPException:
+    return HTTPException(status.HTTP_400_BAD_REQUEST, message)
+
+
+def _repo_path_for_reset(project: Project) -> Path:
+    if not project.repo_path:
+        raise _reset_failure("Cannot reset filesystem work because the project repo path is not configured.")
+    repo_path = Path(project.repo_path).expanduser().resolve()
+    if not repo_path.exists():
+        raise _reset_failure(f"Cannot reset filesystem work because the repo path does not exist: {repo_path}")
+    result = _reset_git_command(repo_path, "rev-parse", "--is-inside-work-tree")
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "Path is not a git repository").strip()
+        raise _reset_failure(f"Cannot reset filesystem work: {detail}")
+    return repo_path
+
+
+def _safe_reset_worktree_path(project: Project, worktree_path: str) -> Path:
+    root = get_effective_worktree_root(project).resolve()
+    path = Path(worktree_path).expanduser().resolve()
+    if path == root or not path.is_relative_to(root):
+        raise _reset_failure(f"Refusing to remove worktree outside isolated worktree root: {path}")
+    return path
+
+
+def _safe_agent_branch_name(work_item: WorkItem, branch_name: str) -> bool:
+    return branch_name.startswith(f"agent/{work_item.id}-")
+
+
+def _reset_slugify(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
+    return slug[:48] or "ticket"
+
+
+def _default_agent_branch_name(work_item: WorkItem) -> str:
+    return f"agent/{work_item.id}-{_reset_slugify(work_item.title)}"
+
+
+def _default_agent_worktree_path(work_item: WorkItem) -> Path:
+    return get_effective_worktree_root(work_item.project) / f"{work_item.id}-{_reset_slugify(work_item.title)}"
+
+
+def _current_worktree_branch(worktree_path: Path) -> str | None:
+    result = subprocess.run(
+        ["git", "branch", "--show-current"],
+        cwd=worktree_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    branch_name = result.stdout.strip()
+    return branch_name or None
+
+
+def _delete_agent_branch(repo_path: Path, work_item: WorkItem, branch_name: str) -> None:
+    if not _safe_agent_branch_name(work_item, branch_name):
+        raise _reset_failure(f"Refusing to delete unsafe branch during reset: {branch_name}")
+    exists = _reset_git_command(repo_path, "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}")
+    if exists.returncode != 0:
+        return
+    deleted = _reset_git_command(repo_path, "branch", "-D", branch_name)
+    if deleted.returncode != 0:
+        detail = (deleted.stderr or deleted.stdout or f"Failed to delete branch {branch_name}").strip()
+        raise _reset_failure(f"Cannot delete reset branch `{branch_name}`: {detail}")
+
+
+def _remove_agentic_filesystem_work(work_item: WorkItem) -> None:
+    branch_names = [work_item.branch_name] if work_item.branch_name else []
+    default_branch_name = _default_agent_branch_name(work_item)
+    if default_branch_name not in branch_names:
+        branch_names.append(default_branch_name)
+    for branch_name in branch_names:
+        if not _safe_agent_branch_name(work_item, branch_name):
+            raise _reset_failure(f"Refusing to delete unsafe branch during reset: {branch_name}")
+
+    worktree_paths: list[Path] = []
+    if work_item.worktree_path:
+        worktree_paths.append(_safe_reset_worktree_path(work_item.project, work_item.worktree_path))
+    default_worktree_path = _default_agent_worktree_path(work_item)
+    if default_worktree_path not in worktree_paths:
+        worktree_paths.append(default_worktree_path)
+
+    repo_path: Path | None = None
+    for worktree_path in worktree_paths:
+        if not worktree_path.exists():
+            continue
+        if not (worktree_path / ".git").exists():
+            raise _reset_failure(f"Worktree path exists but is not a git worktree: {worktree_path}")
+        current_branch = _current_worktree_branch(worktree_path)
+        if current_branch and not _safe_agent_branch_name(work_item, current_branch):
+            raise _reset_failure(f"Refusing to delete unsafe branch during reset: {current_branch}")
+        if current_branch and current_branch not in branch_names:
+            branch_names.append(current_branch)
+        repo_path = _repo_path_for_reset(work_item.project)
+        removed = _reset_git_command(repo_path, "worktree", "remove", "--force", str(worktree_path))
+        if removed.returncode != 0:
+            detail = (removed.stderr or removed.stdout or f"Failed to remove worktree {worktree_path}").strip()
+            raise _reset_failure(f"Cannot remove reset worktree: {detail}")
+
+    for branch_name in branch_names:
+        repo_path = repo_path or _repo_path_for_reset(work_item.project)
+        _delete_agent_branch(repo_path, work_item, branch_name)
+
+
 def reset_agentic_work(db: Session, work_item: WorkItem) -> WorkItem:
     assert_no_active_agent_run(db, work_item.id)
+    _remove_agentic_filesystem_work(work_item)
 
     db.query(AgentEvent).filter(AgentEvent.work_item_id == work_item.id).delete(synchronize_session=False)
     db.query(AgentDecision).filter(AgentDecision.work_item_id == work_item.id).delete(synchronize_session=False)
@@ -613,10 +733,7 @@ def reset_agentic_work(db: Session, work_item: WorkItem) -> WorkItem:
     db.query(ReviewFinding).filter(ReviewFinding.work_item_id == work_item.id).delete(synchronize_session=False)
     db.query(FileChange).filter(FileChange.work_item_id == work_item.id).delete(synchronize_session=False)
     db.query(AgentRun).filter(AgentRun.work_item_id == work_item.id).delete(synchronize_session=False)
-    db.query(TicketComment).filter(
-        TicketComment.work_item_id == work_item.id,
-        TicketComment.author_type.in_([CommentAuthorType.AGENT, CommentAuthorType.SYSTEM]),
-    ).delete(synchronize_session=False)
+    db.query(TicketComment).filter(TicketComment.work_item_id == work_item.id).delete(synchronize_session=False)
 
     work_item.current_agent_status = None
     work_item.latest_event_summary = None

@@ -62,6 +62,8 @@ const COLUMNS: Array<{ id: BoardColumnId; label: string; dot: string; empty: str
   { id: 'done', label: 'Done', dot: '#14b8a6', empty: 'Human-approved work' },
 ]
 
+const POST_DEVELOPMENT_REVISION_LIMIT = 2
+
 const EXECUTION_NODE_METADATA: Record<string, { label: string; description: string }> = {
   cto_decision: { label: 'CTO Decision', description: 'Supervisor agent chooses the next action' },
   guardrails: { label: 'Guardrails', description: 'Backend validates safety and workflow constraints' },
@@ -70,10 +72,11 @@ const EXECUTION_NODE_METADATA: Record<string, { label: string; description: stri
   codex_plan_review: { label: 'Plan Review', description: 'Codex critiques the plan before code changes' },
   questions: { label: 'Questions', description: 'Pause if agents need human input' },
   claude_development: { label: 'Develop', description: 'Claude implements or revises the change' },
+  review_response: { label: 'Review Response', description: 'Claude evaluates reviewer feedback, up to two passes' },
   collect_file_changes: { label: 'Collect Files', description: 'Record changed files after implementation' },
   agent_review: { label: 'Agent Review', description: 'Codex reviews the implementation' },
   route_review: { label: 'Route Review', description: 'Route review outcome to adjust, block, or human review' },
-  adjust: { label: 'Adjust', description: 'Claude fixes blocking findings within review limits' },
+  adjust: { label: 'Adjust', description: 'Legacy review-fix phase' },
   human_review: { label: 'Human Review', description: 'Waiting on final operator decision' },
 }
 
@@ -1236,12 +1239,13 @@ function TicketDetail({
   const activeRun = runs.find((run) => run.status === 'running' || run.status === 'queued')
   const trace = buildExecutionTrace(events)
   const transcript = buildTranscript(comments, decisions, events)
+  const reviewRoundLimit = effectiveReviewRoundLimit(ticket)
 
   return (
     <section>
       <PageHead
         title={ticket.title}
-        subtitle={`TICKET-${ticket.id} · ${STATUS_LABELS[ticket.status]} · review round ${ticket.review_round}/${ticket.max_review_rounds}`}
+        subtitle={`TICKET-${ticket.id} · ${STATUS_LABELS[ticket.status]} · review round ${ticket.review_round}/${reviewRoundLimit}`}
         action={<Button variant="outline" type="button" onClick={onBack}>Back to Board</Button>}
       />
       <TaskHero ticket={ticket} activeRun={activeRun} trace={trace} findings={findings} files={files} />
@@ -1341,6 +1345,7 @@ function TaskHero({
   const phase = taskPhase(ticket, activeRun)
   const lastStep = trace.length > 0 ? trace[trace.length - 1] : null
   const openBlockers = findings.filter((finding) => finding.status === 'open' && finding.blocking).length
+  const reviewRoundLimit = effectiveReviewRoundLimit(ticket)
   return (
     <section className={`task-hero task-hero--${phase.tone}`}>
       <div className="task-hero__copy">
@@ -1355,7 +1360,7 @@ function TaskHero({
       </div>
       <div className="task-hero__facts">
         <HeroFact label="Status" value={STATUS_LABELS[ticket.status]} />
-        <HeroFact label="Review Round" value={`${ticket.review_round}/${ticket.max_review_rounds}`} />
+        <HeroFact label="Review Round" value={`${ticket.review_round}/${reviewRoundLimit}`} />
         <HeroFact label="Branch" value={ticket.branch_name || 'Not created'} />
         <HeroFact label="Worktree" value={ticket.worktree_path || 'Not created'} wide />
       </div>
@@ -1475,7 +1480,7 @@ function HumanGate({
                 <AlertDialogHeader>
                   <AlertDialogTitle>Reset agent work?</AlertDialogTitle>
                   <AlertDialogDescription>
-                    This clears all agent-generated runs, events, findings, decisions, file changes, and system notes. Human comments and the execution brief remain.
+                    This permanently clears all agent work, comments, run history, findings, decisions, file changes, and discards isolated worktree changes. The execution brief remains.
                   </AlertDialogDescription>
                 </AlertDialogHeader>
                 <AlertDialogFooter>
@@ -1936,6 +1941,10 @@ function buildExecutionTrace(events: AgentEvent[]): ExecutionTraceStep[] {
   }
 
   return trace
+}
+
+function effectiveReviewRoundLimit(ticket: WorkItem) {
+  return Math.min(ticket.max_review_rounds, POST_DEVELOPMENT_REVISION_LIMIT)
 }
 
 function executionSummaryFromTrace(trace: ExecutionTraceStep[]) {

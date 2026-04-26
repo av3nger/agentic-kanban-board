@@ -8,7 +8,7 @@ import subprocess
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict, cast
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres import PostgresSaver
@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from app.agent_runners import (
     AgentRunRequest,
+    StreamedProcessResult,
     WorkflowCancelled,
     WorkflowError,
     _agent_no_output_timeout,
@@ -80,6 +81,7 @@ GRAPH_NODES = {
     "codex_plan_review": "Plan Review",
     "questions": "Questions",
     "claude_development": "Develop",
+    "review_response": "Review Response",
     "collect_file_changes": "Collect File Changes",
     "agent_review": "Agent Review",
     "route_review": "Route Review",
@@ -95,6 +97,9 @@ CLAUDE_BUILDER_AGENT = {
     }
 }
 DEFAULT_CLAUDE_BUILD_ALLOWED_TOOLS = "Read,Glob,Grep,LS,Edit,MultiEdit,Write,Bash(git *),Bash(npm *),Bash(pnpm *),Bash(yarn *),Bash(composer *),Bash(php *)"
+UNTRACKED_REVIEW_FILE_LIMIT = 20
+UNTRACKED_REVIEW_FILE_BYTES = 20_000
+UNTRACKED_REVIEW_TOTAL_BYTES = 80_000
 
 CTO_ACTIONS = {
     "prepare_worktree",
@@ -102,33 +107,38 @@ CTO_ACTIONS = {
     "plan_review",
     "ask_user",
     "develop",
+    "review_response",
     "collect_files",
     "review",
     "adjust",
     "human_review",
     "block",
 }
-DEVELOPMENT_GATED_ACTIONS = {"develop", "collect_files", "review", "adjust", "human_review"}
+DEVELOPMENT_GATED_ACTIONS = {"develop", "review_response", "collect_files", "review", "adjust", "human_review"}
+PLAN_REVISION_LIMIT = 1
+POST_DEVELOPMENT_REVISION_LIMIT = 2
 
 
-class WorkflowState(TypedDict, total=False):
+class WorkflowState(TypedDict):
     work_item_id: int
-    step_count: int
-    action: str
-    guarded_action: str
-    cto_decision: dict[str, Any]
-    guardrail_reason: str
-    worktree_ready: bool
-    plan: dict[str, Any]
-    plan_review: dict[str, Any]
-    questions_pending: bool
-    human_answer: str
-    developed: bool
-    claude_run_id: int
-    files_collected: bool
-    review: dict[str, Any]
-    blocked: bool
-    block_reason: str
+    step_count: NotRequired[int]
+    action: NotRequired[str]
+    guarded_action: NotRequired[str]
+    cto_decision: NotRequired[dict[str, Any]]
+    guardrail_reason: NotRequired[str]
+    worktree_ready: NotRequired[bool]
+    plan: NotRequired[dict[str, Any]]
+    plan_revision_count: NotRequired[int]
+    plan_review: NotRequired[dict[str, Any]]
+    questions_pending: NotRequired[bool]
+    human_answer: NotRequired[str]
+    developed: NotRequired[bool]
+    claude_run_id: NotRequired[int]
+    files_collected: NotRequired[bool]
+    review: NotRequired[dict[str, Any]]
+    review_response_done: NotRequired[bool]
+    blocked: NotRequired[bool]
+    block_reason: NotRequired[str]
 
 
 _TEST_CHECKPOINTER = InMemorySaver()
@@ -360,6 +370,10 @@ PERMISSION_BLOCK_PATTERNS = (
     re.compile(r"\bno code changes were made\b.*\b(?:permission|blocked|write|edit)\b", re.IGNORECASE | re.DOTALL),
     re.compile(r"\b(?:could not|unable to|can't)\b.*\b(?:edit|write|modify)\b", re.IGNORECASE),
 )
+INTERNAL_REMINDER_PATTERN = re.compile(
+    r"<system-reminder\b[^>]*>.*?</system-reminder>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _detect_permission_blocked_output(stdout: str, stderr: str) -> str | None:
@@ -370,6 +384,14 @@ def _detect_permission_blocked_output(stdout: str, stderr: str) -> str | None:
         if pattern.search(text):
             return _truncate(text, 1600)
     return None
+
+
+def _detect_claude_permission_blocked_output(
+    result: StreamedProcessResult, *, parse_claude_stream: bool
+) -> str | None:
+    if parse_claude_stream:
+        return _detect_permission_blocked_output(result.structured_output or "", result.stderr or "")
+    return _detect_permission_blocked_output(result.stdout or "", result.stderr or "")
 
 
 def _permission_request_payload(work_item: WorkItem, raw_message: str | None = None) -> dict[str, Any]:
@@ -497,6 +519,35 @@ def _open_findings_for_prompt(db: Session, work_item_id: int) -> str:
     )
 
 
+def _review_feedback_for_prompt(review: dict[str, Any] | None) -> str:
+    if not isinstance(review, dict) or not review.get("findings"):
+        return "No review feedback."
+    lines: list[str] = []
+    for index, finding in enumerate(review.get("findings", []), start=1):
+        if not isinstance(finding, dict):
+            continue
+        location = ""
+        if finding.get("file_path"):
+            location = str(finding["file_path"])
+            if finding.get("line_number"):
+                location = f"{location}:{finding['line_number']}"
+        lines.append(
+            "\n".join(
+                part
+                for part in [
+                    f"{index}. [{finding.get('severity', 'medium')}] "
+                    f"{'BLOCKING' if finding.get('blocking') else 'advisory'} "
+                    f"{finding.get('title') or 'Review finding'}",
+                    f"   Location: {location}" if location else "",
+                    f"   Description: {finding.get('description') or 'No description provided.'}",
+                    f"   Suggested fix: {finding.get('suggested_fix')}" if finding.get("suggested_fix") else "",
+                ]
+                if part
+            )
+        )
+    return "\n".join(lines) if lines else "No review feedback."
+
+
 def _load_ecc_plan_command_text() -> str | None:
     explicit_path = os.getenv("CLAUDE_PLAN_COMMAND_FILE")
     candidate_paths = [
@@ -619,18 +670,24 @@ Claude Plan:
 """.strip()
 
 
+def _clean_agent_text(value: Any) -> str:
+    text = INTERNAL_REMINDER_PATTERN.sub("", str(value))
+    return " ".join(text.strip().split())
+
+
 def _as_string_list(value: Any) -> list[str]:
     if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
+        return [cleaned for item in value if (cleaned := _clean_agent_text(item))]
     if isinstance(value, str) and value.strip():
-        return [value.strip()]
+        cleaned = _clean_agent_text(value)
+        return [cleaned] if cleaned else []
     return []
 
 
 def _normal_plan(raw: dict[str, Any] | None) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     return {
-        "summary": str(raw.get("summary") or "Claude produced an implementation plan."),
+        "summary": _clean_agent_text(raw.get("summary") or "Claude produced an implementation plan."),
         "steps": _as_string_list(raw.get("steps")),
         "files_likely_touched": _as_string_list(raw.get("files_likely_touched")),
         "questions_for_user": _as_string_list(raw.get("questions_for_user")),
@@ -645,7 +702,7 @@ def _normal_plan_review(raw: dict[str, Any] | None) -> dict[str, Any]:
     verdict = raw.get("verdict") if raw.get("verdict") in {"ok", "needs_user", "revise", "unsafe"} else "needs_user"
     return {
         "verdict": verdict,
-        "summary": str(raw.get("summary") or "Codex reviewed the plan."),
+        "summary": _clean_agent_text(raw.get("summary") or "Codex reviewed the plan."),
         "questions_for_user": _as_string_list(raw.get("questions_for_user")),
         "risks": _as_string_list(raw.get("risks")),
         "recommendations": _as_string_list(raw.get("recommendations")),
@@ -695,9 +752,12 @@ def _questions_for_human_input(
     answered_question_keys: set[str] | None = None,
 ) -> list[str]:
     questions = [*plan.get("questions_for_user", []), *review.get("questions_for_user", [])]
-    questions = [str(question).strip() for question in questions if str(question).strip()]
+    questions = [cleaned for question in questions if (cleaned := _clean_agent_text(question))]
     if not questions and review.get("verdict") in {"needs_user", "unsafe"}:
-        questions = [review.get("summary") or "Codex marked the plan as unsafe or needing user input."]
+        summary = _clean_agent_text(
+            review.get("summary") or "Codex marked the plan as unsafe or needing user input."
+        )
+        questions = [summary] if summary else []
     return _dedupe_unanswered_questions(questions, answered_question_keys)
 
 
@@ -721,9 +781,63 @@ def _plan_review_needs_user(
     return bool(_questions_for_human_input({}, review or {}, answered_question_keys))
 
 
+def _plan_revision_count(state: WorkflowState) -> int:
+    try:
+        return max(0, int(state.get("plan_revision_count", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _plan_revision_limit_reason() -> str:
+    return f"Guardrail stopped planning because the plan revision limit of {PLAN_REVISION_LIMIT} was reached."
+
+
+def _plan_action_override(
+    state: WorkflowState, answered_question_keys: set[str] | None = None
+) -> tuple[str, str] | None:
+    if not state.get("plan") or _plan_revision_count(state) < PLAN_REVISION_LIMIT:
+        return None
+    if not _plan_is_actionable(state.get("plan")):
+        if _plan_has_questions(state.get("plan"), answered_question_keys):
+            return "ask_user", "Guardrail requires answers before the capped plan can become actionable."
+        return "block", "Guardrail stopped planning because the plan revision limit was reached and the latest plan is not actionable."
+    if _plan_has_questions(state.get("plan"), answered_question_keys):
+        return "ask_user", "Guardrail requires answers before the plan can be revised."
+    review = state.get("plan_review") or {}
+    if not review:
+        return "plan_review", "Guardrail stopped additional planning because the plan revision limit was reached; reviewing the latest actionable plan."
+    if _plan_review_allows_development(review):
+        return "develop", "Guardrail stopped additional planning because the plan revision limit was reached; development can proceed with the approved plan."
+    if review.get("verdict") == "unsafe":
+        return "block", "Guardrail blocked work because Codex marked the capped plan unsafe."
+    if _plan_review_needs_user(review, answered_question_keys):
+        return "ask_user", "Guardrail requires user input before the plan can be revised."
+    if review.get("verdict") == "revise":
+        return "develop", "Guardrail stopped additional planning because the plan revision limit was reached; proceeding with the latest actionable plan and Codex review concerns."
+    return "plan_review", "Guardrail stopped additional planning because the plan revision limit was reached; a review decision is still required."
+
+
+def _route_to_plan_or_block(
+    state: WorkflowState,
+    reason: str,
+    answered_question_keys: set[str] | None = None,
+) -> tuple[str, str]:
+    return _plan_action_override(state, answered_question_keys) or ("plan", reason)
+
+
+def _post_development_revision_limit(work_item: WorkItem) -> int:
+    try:
+        configured_limit = int(work_item.max_review_rounds)
+    except (TypeError, ValueError):
+        configured_limit = POST_DEVELOPMENT_REVISION_LIMIT
+    return max(0, min(configured_limit, POST_DEVELOPMENT_REVISION_LIMIT))
+
+
 def _development_gate_override(
     state: WorkflowState, answered_question_keys: set[str] | None = None
 ) -> tuple[str, str] | None:
+    if state.get("developed"):
+        return None
     plan = state.get("plan") or {}
     review = state.get("plan_review") or {}
     if not plan:
@@ -731,16 +845,28 @@ def _development_gate_override(
     if not _plan_is_actionable(plan):
         if _plan_has_questions(plan, answered_question_keys):
             return "ask_user", "Guardrail requires answers before the plan can become actionable."
-        return "plan", "Guardrail requires an actionable plan before downstream work."
+        return _route_to_plan_or_block(
+            state,
+            "Guardrail requires an actionable plan before downstream work.",
+            answered_question_keys,
+        )
     if not review:
         return "plan_review", "Guardrail requires plan review before implementation."
     if not _plan_review_allows_development(review):
         if _plan_review_needs_user(review, answered_question_keys):
             return "ask_user", "Guardrail requires user input before implementation."
         if review.get("verdict") in {"needs_user", "unsafe"}:
-            return "plan", "Guardrail requires replanning after human input before implementation."
+            return _route_to_plan_or_block(
+                state,
+                "Guardrail requires replanning after human input before implementation.",
+                answered_question_keys,
+            )
         if review.get("verdict") == "revise":
-            return "plan", "Guardrail requires plan revision before implementation."
+            return _route_to_plan_or_block(
+                state,
+                "Guardrail requires plan revision before implementation.",
+                answered_question_keys,
+            )
         return "plan_review", "Guardrail requires an approved plan review before implementation."
     if state.get("questions_pending"):
         return "ask_user", "Guardrail requires pending questions to be answered before implementation."
@@ -752,8 +878,24 @@ def _build_claude_prompt(
     work_item: WorkItem,
     plan: dict[str, Any] | None = None,
     plan_review: dict[str, Any] | None = None,
+    review_feedback: dict[str, Any] | None = None,
 ) -> str:
     project = work_item.project
+    review_response_section = ""
+    if review_feedback:
+        review_response_section = f"""
+
+Review Feedback To Evaluate:
+{_review_feedback_for_prompt(review_feedback)}
+
+Review response instructions:
+- This is not a blind fix pass. Treat Codex feedback as input to evaluate.
+- Address feedback that identifies a real production issue.
+- Push back when feedback is incorrect, over-scoped, inconsistent with existing code patterns, or would over-engineer this ticket.
+- Do not over-engineer. Prefer the smallest production-quality change that follows current project patterns and APIs.
+- If you push back on a finding, explain the production rationale in `findings_pushed_back` or `unresolved_issues`.
+- Make one focused pass, then stop for another Codex review.
+"""
     return f"""
 You are Claude Code implementing a ticket from a local agentic project board.
 
@@ -785,10 +927,13 @@ Reviewed Implementation Plan:
 
 Codex Plan Review:
 {json.dumps(plan_review or {}, indent=2)}
+{review_response_section}
 
 Return shape if possible:
 {{
   "summary": "what changed",
+  "findings_addressed": ["review finding addressed"],
+  "findings_pushed_back": [{{"title": "finding", "rationale": "why not changed", "production_reasoning": "why this is safer"}}],
   "files_changed": ["path"],
   "commands_run": ["command"],
   "checks_run": ["command or none"],
@@ -915,6 +1060,7 @@ def run_claude_plan(
 
     attempts: list[dict[str, Any]] = []
     output_json: dict[str, Any] | None = None
+    final_result: StreamedProcessResult | None = None
     for attempt_name, attempt_prompt in [
         ("slash", prompt),
         (
@@ -978,13 +1124,21 @@ def run_claude_plan(
         }
         attempts.append(attempt)
         output_json = {**attempt, "attempts": attempts}
+        final_result = result
         if result.returncode != 0 or parsed:
             break
-    if output_json is None:
+    if output_json is None or final_result is None:
         raise WorkflowError("Claude planning did not run")
-    if result.returncode != 0:
+    if final_result.returncode != 0:
         _fail_run(db, run, "Claude planning failed", output_json)
-        raise WorkflowError((result.stderr or result.structured_output or result.stdout or "Claude planning failed").strip())
+        raise WorkflowError(
+            (
+                final_result.stderr
+                or final_result.structured_output
+                or final_result.stdout
+                or "Claude planning failed"
+            ).strip()
+        )
     if output_json.get("parsed") is None:
         _fail_run(db, run, "Claude planning did not return parseable JSON", output_json)
         raise WorkflowError("Claude planning did not return parseable JSON")
@@ -1071,6 +1225,9 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
     if result.returncode != 0:
         _fail_run(db, run, "Codex plan review failed", output_json)
         raise WorkflowError((result.stderr or result.stdout or "Codex plan review failed").strip())
+    if output_json.get("parsed") is None:
+        _fail_run(db, run, "Codex plan review did not return parseable JSON", output_json)
+        raise WorkflowError("Codex plan review did not return parseable JSON")
     review = _normal_plan_review(output_json.get("parsed"))
     output_json["normalized"] = review
     _complete_run(db, run, output_json)
@@ -1134,14 +1291,19 @@ def run_claude(
     work_item: WorkItem,
     plan: dict[str, Any] | None = None,
     plan_review: dict[str, Any] | None = None,
+    *,
+    review_feedback: dict[str, Any] | None = None,
+    node_id: str = "claude_development",
 ) -> AgentRun:
-    prompt = _build_claude_prompt(db, work_item, plan, plan_review)
+    prompt = _build_claude_prompt(db, work_item, plan, plan_review, review_feedback=review_feedback)
+    node_label = GRAPH_NODES[node_id]
     run = _create_run(db, work_item.id, AgentType.CLAUDE, {"prompt": prompt})
+    phase_label = "review response" if node_id == "review_response" else "implementation"
     create_event(
         db,
         work_item.id,
         "claude_started",
-        "Claude started implementation",
+        f"Claude started {phase_label}",
         agent_run_id=run.id,
         current_agent_status="Claude running",
     )
@@ -1151,17 +1313,17 @@ def run_claude(
         create_graph_event(
             db,
             work_item.id,
-            "claude_development",
-            GRAPH_NODES["claude_development"],
+            node_id,
+            node_label,
             "running",
-            "Claude fake implementation started",
+            f"Claude fake {phase_label} started",
             agent_run_id=run.id,
         )
         create_graph_event(
             db,
             work_item.id,
-            "claude_development",
-            GRAPH_NODES["claude_development"],
+            node_id,
+            node_label,
             "output",
             output["summary"],
             agent_run_id=run.id,
@@ -1171,10 +1333,10 @@ def run_claude(
         create_graph_event(
             db,
             work_item.id,
-            "claude_development",
-            GRAPH_NODES["claude_development"],
+            node_id,
+            node_label,
             "success",
-            "Claude fake implementation completed",
+            f"Claude fake {phase_label} completed",
             severity=EventSeverity.SUCCESS,
             agent_run_id=run.id,
         )
@@ -1182,7 +1344,7 @@ def run_claude(
             db,
             work_item.id,
             "claude_completed",
-            "Claude completed implementation (fake mode)",
+            f"Claude completed {phase_label} (fake mode)",
             severity=EventSeverity.SUCCESS,
             agent_run_id=run.id,
             current_agent_status="Claude completed",
@@ -1190,18 +1352,20 @@ def run_claude(
         return run
 
     command = _claude_build_command(prompt, worktree_path=work_item.worktree_path)
+    parse_claude_stream = _command_uses_claude_stream_json(command)
     try:
         result = _run_agent_command(
             db,
             work_item,
             AgentRunRequest(
-                node_id="claude_development",
-                node_label=GRAPH_NODES["claude_development"],
+                node_id=node_id,
+                node_label=node_label,
                 command=command,
                 cwd=work_item.worktree_path or ".",
                 agent_run_id=run.id,
                 timeout=_agent_timeout(),
-                parse_claude_stream=_command_uses_claude_stream_json(command),
+                parse_claude_stream=parse_claude_stream,
+                emit_completion_event=False,
             ),
         )
     except WorkflowError as exc:
@@ -1223,17 +1387,29 @@ def run_claude(
         "structured_output": _truncate(result.structured_output),
         "parsed": _extract_json_object(result.structured_output or result.stdout or ""),
     }
-    permission_blocked = _detect_permission_blocked_output(
-        "\n".join(part for part in [result.structured_output, result.stdout] if part),
-        result.stderr or "",
+    permission_blocked = _detect_claude_permission_blocked_output(
+        result,
+        parse_claude_stream=parse_claude_stream,
     )
     if permission_blocked:
         _fail_run(db, run, "Claude needs write permission", output_json)
+        create_graph_event(
+            db,
+            work_item.id,
+            node_id,
+            node_label,
+            "error",
+            f"Claude needs write permission before {phase_label} can continue",
+            severity=EventSeverity.WARNING,
+            agent_run_id=run.id,
+            current_agent_status="Development · Claude needs write permission",
+            payload_json={"raw_message": permission_blocked},
+        )
         create_event(
             db,
             work_item.id,
             "permission_required",
-            "Claude needs write permission before implementation can continue",
+            f"Claude needs write permission before {phase_label} can continue",
             severity=EventSeverity.WARNING,
             agent_run_id=run.id,
             current_agent_status="Development · Claude needs write permission",
@@ -1268,11 +1444,22 @@ def run_claude(
             rationale=decision.get("rationale"),
             agent_run_id=run.id,
         )
+    create_graph_event(
+        db,
+        work_item.id,
+        node_id,
+        node_label,
+        "success",
+        "Review response complete" if node_id == "review_response" else "Implementation complete",
+        severity=EventSeverity.SUCCESS,
+        agent_run_id=run.id,
+        current_agent_status="Claude completed",
+    )
     create_event(
         db,
         work_item.id,
         "claude_completed",
-        "Claude completed implementation",
+        f"Claude completed {phase_label}",
         severity=EventSeverity.SUCCESS,
         agent_run_id=run.id,
         current_agent_status="Claude completed",
@@ -1362,10 +1549,79 @@ def collect_file_changes(db: Session, work_item: WorkItem, agent_run_id: int | N
     )
 
 
+def _untracked_paths_from_porcelain(status_output: str) -> list[str]:
+    paths: list[str] = []
+    for entry in status_output.split("\0"):
+        if len(entry) < 4 or entry[:2] != "??":
+            continue
+        path = entry[3:].strip()
+        if path:
+            paths.append(path)
+    return paths
+
+
+def _untracked_file_context(worktree_path: str) -> str:
+    status = _run_subprocess(
+        ["git", "status", "--porcelain=v1", "--untracked-files=all", "-z"],
+        worktree_path,
+        timeout=120,
+    )
+    if status.returncode != 0:
+        return ""
+
+    root = Path(worktree_path).resolve()
+    sections: list[str] = []
+    total_bytes = 0
+    paths = _untracked_paths_from_porcelain(status.stdout)
+    for relative_path in paths[:UNTRACKED_REVIEW_FILE_LIMIT]:
+        remaining_bytes = UNTRACKED_REVIEW_TOTAL_BYTES - total_bytes
+        if remaining_bytes <= 0:
+            break
+        file_path = (root / relative_path).resolve()
+        try:
+            file_path.relative_to(root)
+        except ValueError:
+            continue
+        if not file_path.is_file():
+            continue
+
+        read_limit = min(UNTRACKED_REVIEW_FILE_BYTES, remaining_bytes)
+        try:
+            with file_path.open("rb") as handle:
+                data = handle.read(read_limit + 1)
+        except OSError as exc:
+            sections.append(f"### {relative_path}\n[Could not read file: {exc}]")
+            continue
+
+        truncated = len(data) > read_limit
+        data = data[:read_limit]
+        total_bytes += len(data)
+        if b"\0" in data:
+            sections.append(f"### {relative_path}\n[Binary file omitted]")
+            continue
+
+        text = data.decode("utf-8", errors="replace").rstrip("\n")
+        suffix = "\n...[truncated]" if truncated else ""
+        sections.append(f"### {relative_path}\n{text}{suffix}")
+
+    if len(paths) > UNTRACKED_REVIEW_FILE_LIMIT:
+        omitted_count = len(paths) - UNTRACKED_REVIEW_FILE_LIMIT
+        sections.append(f"...[{omitted_count} untracked file(s) omitted]")
+    if not sections:
+        return ""
+    return "Untracked file contents:\n" + "\n\n".join(sections)
+
+
 def _git_diff_for_review(worktree_path: str) -> str:
-    status = _run_subprocess(["git", "status", "--short"], worktree_path, timeout=120)
+    status = _run_subprocess(
+        ["git", "status", "--short", "--untracked-files=all"],
+        worktree_path,
+        timeout=120,
+    )
     diff = _run_subprocess(["git", "diff", "--no-ext-diff", "HEAD"], worktree_path, timeout=120)
-    return f"Git status:\n{status.stdout}\n\nGit diff:\n{diff.stdout}"
+    untracked = _untracked_file_context(worktree_path)
+    untracked_section = f"\n\n{untracked}" if untracked else ""
+    return f"Git status:\n{status.stdout}\n\nGit diff:\n{diff.stdout}{untracked_section}"
 
 
 def _implementation_summary(db: Session, work_item_id: int) -> str:
@@ -1415,6 +1671,9 @@ Return ONLY valid JSON with this shape:
 
 Review for correctness against the approved brief, likely bugs, missed acceptance criteria,
 and obvious verification gaps. Mark a finding blocking only when it should prevent human review.
+If this is a follow-up review after Claude responded to prior findings, explicitly evaluate
+whether each prior finding was fixed, reasonably pushed back on, or still open. Treat Claude's
+pushback as something to verify, not automatically accept or reject.
 
 Ticket #{work_item.id}: {work_item.title}
 Description:
@@ -1425,6 +1684,9 @@ Approved Execution Brief:
 
 Claude Implementation Summary:
 {_implementation_summary(db, work_item.id)}
+
+Prior Review Feedback To Re-check:
+{_open_findings_for_prompt(db, work_item.id)}
 
 Diff:
 {diff}
@@ -1447,8 +1709,10 @@ def _normal_review(raw: dict[str, Any] | None) -> dict[str, Any]:
             ],
         }
     verdict = raw.get("verdict") if raw.get("verdict") in {"pass", "fail", "needs_human"} else "needs_human"
-    findings = raw.get("findings") if isinstance(raw.get("findings"), list) else []
-    decisions = raw.get("decisions") if isinstance(raw.get("decisions"), list) else []
+    raw_findings = raw.get("findings")
+    raw_decisions = raw.get("decisions")
+    findings: list[Any] = raw_findings if isinstance(raw_findings, list) else []
+    decisions: list[Any] = raw_decisions if isinstance(raw_decisions, list) else []
     return {
         "verdict": verdict,
         "summary": str(raw.get("summary") or "Codex review completed."),
@@ -1550,6 +1814,11 @@ def run_codex_review(db: Session, work_item: WorkItem) -> dict[str, Any]:
     review = _normal_review(raw_review)
     output_json["normalized"] = review
     _complete_run(db, run, output_json)
+    db.execute(
+        update(ReviewFinding)
+        .where(ReviewFinding.work_item_id == work_item.id, ReviewFinding.status == FindingStatus.OPEN)
+        .values(status=FindingStatus.RESOLVED)
+    )
     if _fake_agents_enabled():
         create_graph_event(
             db,
@@ -1693,7 +1962,7 @@ def route_after_review(db: Session, work_item: WorkItem, review: dict[str, Any])
         )
         return False
 
-    if blocking_findings and work_item.review_round < work_item.max_review_rounds:
+    if blocking_findings and work_item.review_round < _post_development_revision_limit(work_item):
         work_item.review_round += 1
         work_item.status = WorkItemStatus.IN_DEVELOPMENT
         work_item.current_agent_status = f"Revision round {work_item.review_round} starting"
@@ -1729,7 +1998,7 @@ def route_after_review(db: Session, work_item: WorkItem, review: dict[str, Any])
         return True
 
     if blocking_findings:
-        message = "Blocked; max review rounds reached with blocking findings"
+        message = "Blocked; post-development revision cap reached with blocking findings"
     else:
         message = "Moved to Human Review with non-blocking review warnings"
     work_item.status = WorkItemStatus.BLOCKED if blocking_findings else WorkItemStatus.HUMAN_REVIEW
@@ -1773,6 +2042,16 @@ def _latest_review_has_blocking_findings(review: dict[str, Any] | None) -> bool:
     return any(bool(finding.get("blocking", False)) for finding in review.get("findings", []))
 
 
+def _latest_review_has_findings(review: dict[str, Any] | None) -> bool:
+    return isinstance(review, dict) and any(isinstance(finding, dict) for finding in review.get("findings", []))
+
+
+def _review_response_required(work_item: WorkItem, review: dict[str, Any] | None) -> bool:
+    if not _latest_review_has_findings(review) or work_item.review_round >= _post_development_revision_limit(work_item):
+        return False
+    return work_item.review_round <= 0 or _latest_review_has_blocking_findings(review)
+
+
 def _blocking_finding_titles(review: dict[str, Any] | None) -> list[str]:
     if not isinstance(review, dict):
         return []
@@ -1799,6 +2078,8 @@ def _state_summary(state: WorkflowState) -> dict[str, Any]:
         "worktree_ready": bool(state.get("worktree_ready")),
         "has_plan": bool(state.get("plan")),
         "plan_is_actionable": _plan_is_actionable(state.get("plan")),
+        "plan_revision_count": _plan_revision_count(state),
+        "plan_revision_limit": PLAN_REVISION_LIMIT,
         "has_plan_review": bool(state.get("plan_review")),
         "plan_review_verdict": (state.get("plan_review") or {}).get("verdict"),
         "plan_review_allows_development": _plan_review_allows_development(state.get("plan_review")),
@@ -1806,7 +2087,9 @@ def _state_summary(state: WorkflowState) -> dict[str, Any]:
         "developed": bool(state.get("developed")),
         "files_collected": bool(state.get("files_collected")),
         "has_review": bool(state.get("review")),
+        "review_has_findings": _latest_review_has_findings(state.get("review")),
         "review_has_blocking_findings": _latest_review_has_blocking_findings(state.get("review")),
+        "review_response_done": bool(state.get("review_response_done")),
     }
 
 
@@ -1818,6 +2101,9 @@ def _normal_cto_action(value: str | None) -> str:
         "tests": "review",
         "review_implementation": "review",
         "agent_review": "review",
+        "adjust": "review_response",
+        "fix_review": "review_response",
+        "respond_to_review": "review_response",
         "move_to_human_review": "human_review",
         "needs_user": "ask_user",
         "ask_questions": "ask_user",
@@ -1850,14 +2136,28 @@ def _fake_cto_decision(work_item: WorkItem, state: WorkflowState) -> dict[str, A
         action = "plan"
         rationale = "Ask Claude to plan before changing files."
     elif not _plan_is_actionable(state.get("plan")):
-        action = "ask_user" if _plan_has_questions(state.get("plan")) else "plan"
-        rationale = "Require an actionable plan before downstream work."
+        if _plan_has_questions(state.get("plan")):
+            action = "ask_user"
+            rationale = "Require answers before the plan can become actionable."
+        else:
+            action, rationale = _route_to_plan_or_block(
+                state,
+                "Require an actionable plan before downstream work.",
+                set(),
+            )
     elif not state.get("plan_review"):
         action = "plan_review"
         rationale = "Have Codex review the plan before implementation."
     elif not _plan_review_allows_development(state.get("plan_review")):
-        action = "ask_user" if _plan_review_needs_user(state.get("plan_review")) else "plan"
-        rationale = "Require Codex plan review approval before implementation."
+        if _plan_review_needs_user(state.get("plan_review")):
+            action = "ask_user"
+            rationale = "Require user input before implementation."
+        else:
+            action, rationale = _route_to_plan_or_block(
+                state,
+                "Require Codex plan review approval before implementation.",
+                set(),
+            )
     elif state.get("questions_pending"):
         action = "ask_user"
         rationale = "The plan or plan review contains user questions."
@@ -1870,16 +2170,15 @@ def _fake_cto_decision(work_item: WorkItem, state: WorkflowState) -> dict[str, A
     elif not state.get("review"):
         action = "review"
         rationale = "Have Codex review the implementation."
+    elif _review_response_required(work_item, state.get("review")):
+        action = "review_response"
+        rationale = "Respond once to Codex review feedback before final review routing."
     elif _latest_review_has_blocking_findings(state.get("review")):
-        if work_item.review_round < work_item.max_review_rounds:
-            action = "adjust"
-            rationale = "Blocking findings remain and adjustment rounds are available."
-        else:
-            action = "block"
-            rationale = "Blocking findings remain and max review rounds were reached."
+        action = "block"
+        rationale = "Blocking findings remain after the review response pass."
     else:
         action = "human_review"
-        rationale = "Agent review passed without blocking findings."
+        rationale = "Agent review is ready for human decision after review response policy."
     return _normal_cto_decision({"next_action": action, "rationale": rationale}, action)
 
 
@@ -1890,7 +2189,7 @@ You are the CTO/supervisor agent for a local agentic project board.
 Your job is to decide the next workflow action. You do not edit files directly.
 Return ONLY JSON with this shape:
 {{
-  "next_action": "prepare_worktree | plan | plan_review | ask_user | develop | collect_files | review | adjust | human_review | block",
+  "next_action": "prepare_worktree | plan | plan_review | ask_user | develop | review_response | collect_files | review | human_review | block",
   "rationale": "why this is the correct next step",
   "instructions_for_worker": "specific instructions for the next worker, if any",
   "questions_for_user": ["question"],
@@ -1901,15 +2200,23 @@ Return ONLY JSON with this shape:
 Non-negotiable guardrails that the backend also enforces:
 - Never mark a ticket Done. Only the human can approve Done.
 - Never develop without an approved execution brief and isolated worktree.
-- Never develop without an actionable plan and a Codex plan review verdict of `ok`.
-- Treat Codex plan review verdict `revise` as a required replan, not as implementation approval.
+- Never develop without an actionable plan and Codex plan review. The only exception to `ok` is a capped `revise` verdict after the single allowed plan revision has already been used.
+- Treat Codex plan review verdict `revise` as a required replan while the planning revision budget remains.
+- Only one planning revision is allowed after the initial plan. After that cap, choose `develop` for an actionable revised plan with remaining Codex `revise` concerns, `ask_user` if user input is required, or `block` if the plan is non-actionable or unsafe.
 - Ask the user questions before implementation if required information is missing.
-- Respect max review rounds.
+- After development, collect changed files exactly once before agent review.
+- If `files_collected` is true and no implementation review exists, choose `review`, not `collect_files`.
+- If an implementation review has findings and the post-development revision cap is not reached, choose `review_response`, not `human_review`.
+- `review_response` is a focused Claude pass to evaluate feedback, follow existing code patterns, avoid over-engineering, and push back when reviewer feedback is not production-correct.
+- After each `review_response`, collect files and run another implementation review before deciding the next action.
+- Never run more than {POST_DEVELOPMENT_REVISION_LIMIT} post-development review response or adjustment rounds.
+- Human review requires a completed implementation review with no blocking findings.
 - Prefer the smallest safe next action.
 
 Ticket #{work_item.id}: {work_item.title}
 Status: {work_item.status.value}
-Review round: {work_item.review_round}/{work_item.max_review_rounds}
+Plan revisions used: {_plan_revision_count(state)}/{PLAN_REVISION_LIMIT}
+Post-development revisions used: {work_item.review_round}/{_post_development_revision_limit(work_item)}
 Brief approved: {bool(work_item.brief_approved_at)}
 
 Execution brief:
@@ -2054,6 +2361,10 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
         elif action != "prepare_worktree" and not state.get("worktree_ready") and not work_item.worktree_path:
             action = "prepare_worktree"
             reason = "Guardrail requires an isolated worktree before agent work."
+        elif action == "plan":
+            override = _plan_action_override(state, answered_question_keys)
+            if override is not None:
+                action, reason = override
         elif action == "plan_review":
             if not state.get("plan"):
                 action = "plan"
@@ -2063,41 +2374,121 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
                     action = "ask_user"
                     reason = "Guardrail requires answers before the plan can be reviewed."
                 else:
-                    action = "plan"
-                    reason = "Guardrail requires an actionable plan before plan review."
+                    action, reason = _route_to_plan_or_block(
+                        state,
+                        "Guardrail requires an actionable plan before plan review.",
+                        answered_question_keys,
+                    )
+            elif state.get("plan_review") and not _plan_review_allows_development(state.get("plan_review")):
+                if _plan_review_needs_user(state.get("plan_review"), answered_question_keys):
+                    action = "ask_user"
+                    reason = "Guardrail requires user input before another plan review."
+                else:
+                    action, reason = _route_to_plan_or_block(
+                        state,
+                        "Guardrail requires plan revision before another plan review.",
+                        answered_question_keys,
+                    )
         elif action in DEVELOPMENT_GATED_ACTIONS:
             override = _development_gate_override(state, answered_question_keys)
             if override is not None:
                 action, reason = override
+            elif action == "develop" and state.get("developed"):
+                if not state.get("files_collected"):
+                    action = "collect_files"
+                    reason = "Guardrail found development already complete, so changed files should be collected."
+                elif not state.get("review"):
+                    action = "review"
+                    reason = "Guardrail found development already complete and files collected, so agent review should run."
+                elif _review_response_required(work_item, state.get("review")):
+                    action = "review_response"
+                    reason = "Guardrail found review feedback requiring one response pass."
+                elif _latest_review_has_blocking_findings(state.get("review")):
+                    action = "block"
+                    reason = _human_review_blocked_reason(state.get("review"))
+                else:
+                    action = "human_review"
+                    reason = "Guardrail found development already complete and no blocking findings remain."
+            elif action in {"review_response", "collect_files", "review", "adjust", "human_review"} and not state.get(
+                "developed"
+            ):
+                action = "develop"
+                reason = "Guardrail requires implementation before files, review response, review, or human review."
+            elif action in {"review_response", "review", "adjust", "human_review"} and not state.get("files_collected"):
+                action = "collect_files"
+                reason = "Guardrail requires changed files to be collected before review."
+            elif action == "collect_files":
+                if not state.get("files_collected"):
+                    reason = "Guardrail confirmed development is complete, so changed files should be collected."
+                elif not state.get("review"):
+                    action = "review"
+                    reason = "Guardrail found changed files already collected, so agent review should run next."
+                elif _review_response_required(work_item, state.get("review")):
+                    action = "review_response"
+                    reason = "Guardrail requires one focused review feedback response before final review routing."
+                elif _latest_review_has_blocking_findings(state.get("review")):
+                    action = "block"
+                    reason = _human_review_blocked_reason(state.get("review"))
+                else:
+                    action = "human_review"
+                    reason = "Guardrail found files and review already complete, so human review should run next."
+            elif action == "review_response":
+                if not state.get("review"):
+                    action = "review"
+                    reason = "Guardrail requires an implementation review before review response."
+                elif not _latest_review_has_findings(state.get("review")):
+                    action = "human_review"
+                    reason = "Guardrail found no review findings requiring a review response."
+                elif work_item.review_round >= _post_development_revision_limit(work_item):
+                    action = "block" if _latest_review_has_blocking_findings(state.get("review")) else "human_review"
+                    reason = "Guardrail allows no more than two review response passes before CTO final routing."
+            elif action == "adjust":
+                if not state.get("review"):
+                    action = "review"
+                    reason = "Guardrail requires a review before adjustment."
+                elif _review_response_required(work_item, state.get("review")):
+                    action = "review_response"
+                    reason = "Guardrail converts adjustment to a review feedback response pass."
+                elif _latest_review_has_blocking_findings(state.get("review")):
+                    action = "block"
+                    reason = "Guardrail blocked work because blocking findings remain after review response."
+                else:
+                    action = "human_review"
+                    reason = "Guardrail found no findings requiring another response pass."
+            elif action == "human_review":
+                if not state.get("review"):
+                    action = "review"
+                    reason = "Guardrail requires agent review before human review."
+                elif _review_response_required(work_item, state.get("review")):
+                    action = "review_response"
+                    reason = "Guardrail requires one focused review feedback response before human review."
+                elif _latest_review_has_blocking_findings(state.get("review")):
+                    action = "block"
+                    reason = _human_review_blocked_reason(state.get("review"))
         elif action == "ask_user" and not _questions_for_human_input(
             state.get("plan") or {}, state.get("plan_review") or {}, answered_question_keys
         ):
             override = _development_gate_override(state, answered_question_keys)
             if override is not None:
                 action, reason = override
-            else:
+            elif not state.get("developed"):
                 action = "develop"
                 reason = "Guardrail found no pending questions, so development can continue."
-        elif action in {"collect_files", "review"} and not state.get("developed"):
-            action = "develop"
-            reason = "Guardrail requires implementation before files or review."
-        elif action == "adjust":
-            if not state.get("review"):
+            elif not state.get("files_collected"):
+                action = "collect_files"
+                reason = "Guardrail found no pending questions, so changed files should be collected."
+            elif not state.get("review"):
                 action = "review"
-                reason = "Guardrail requires a review before adjustment."
-            elif not _latest_review_has_blocking_findings(state.get("review")):
-                action = "human_review"
-                reason = "Guardrail found no blocking findings to adjust."
-            elif work_item.review_round >= work_item.max_review_rounds:
-                action = "block"
-                reason = "Guardrail blocked work because max review rounds were reached."
-        elif action == "human_review":
-            if not state.get("review"):
-                action = "review"
-                reason = "Guardrail requires agent review before human review."
+                reason = "Guardrail found no pending questions, so agent review should run."
+            elif _review_response_required(work_item, state.get("review")):
+                action = "review_response"
+                reason = "Guardrail found review feedback requiring one response pass."
             elif _latest_review_has_blocking_findings(state.get("review")):
-                action = "adjust" if work_item.review_round < work_item.max_review_rounds else "block"
+                action = "block"
                 reason = _human_review_blocked_reason(state.get("review"))
+            else:
+                action = "human_review"
+                reason = "Guardrail found no pending questions and no blocking findings."
 
         create_graph_event(
             db,
@@ -2178,7 +2569,14 @@ def plan_node(state: WorkflowState) -> WorkflowState:
             return {**state, "blocked": True, "block_reason": "Work item not found"}
         plan = run_claude_plan(db, work_item, state.get("plan_review"))
         questions_pending = bool(plan.get("questions_for_user"))
-        return {**state, "plan": plan, "plan_review": {}, "questions_pending": questions_pending}
+        plan_revision_count = _plan_revision_count(state) + (1 if state.get("plan") else 0)
+        return {
+            **state,
+            "plan": plan,
+            "plan_revision_count": plan_revision_count,
+            "plan_review": {},
+            "questions_pending": questions_pending,
+        }
 
 
 def plan_review_node(state: WorkflowState) -> WorkflowState:
@@ -2307,13 +2705,65 @@ def review_node(state: WorkflowState) -> WorkflowState:
         return {**state, "review": review}
 
 
+def review_response_node(state: WorkflowState) -> WorkflowState:
+    with SessionLocal() as db:
+        work_item = db.get(WorkItem, state["work_item_id"])
+        if work_item is None:
+            return {**state, "blocked": True, "block_reason": "Work item not found"}
+        if work_item.review_round >= _post_development_revision_limit(work_item):
+            return {
+                **state,
+                "blocked": True,
+                "block_reason": "Review response revision limit reached",
+            }
+        work_item.review_round += 1
+        work_item.status = WorkItemStatus.IN_DEVELOPMENT
+        work_item.current_agent_status = f"Development · review response round {work_item.review_round}"
+        db.commit()
+        create_graph_event(
+            db,
+            work_item.id,
+            "review_response",
+            GRAPH_NODES["review_response"],
+            "running",
+            f"Review response round {work_item.review_round} started",
+            severity=EventSeverity.WARNING,
+            payload_json={"review_round": work_item.review_round},
+            current_agent_status=f"Development · review response round {work_item.review_round}",
+        )
+        create_event(
+            db,
+            work_item.id,
+            "review_response_started",
+            "Codex review feedback sent to Claude for a focused response pass",
+            severity=EventSeverity.WARNING,
+            current_agent_status=f"Development · review response round {work_item.review_round}",
+        )
+        run = run_claude(
+            db,
+            work_item,
+            state.get("plan"),
+            state.get("plan_review"),
+            review_feedback=state.get("review"),
+            node_id="review_response",
+        )
+        return {
+            **state,
+            "developed": True,
+            "files_collected": False,
+            "review": {},
+            "review_response_done": True,
+            "claude_run_id": run.id,
+        }
+
+
 def adjust_node(state: WorkflowState) -> WorkflowState:
     with SessionLocal() as db:
         work_item = db.get(WorkItem, state["work_item_id"])
         if work_item is None:
             return {**state, "blocked": True, "block_reason": "Work item not found"}
-        if work_item.review_round >= work_item.max_review_rounds:
-            return {**state, "blocked": True, "block_reason": "Max review rounds reached"}
+        if work_item.review_round >= _post_development_revision_limit(work_item):
+            return {**state, "blocked": True, "block_reason": "Post-development revision limit reached"}
         work_item.review_round += 1
         work_item.status = WorkItemStatus.IN_DEVELOPMENT
         work_item.current_agent_status = f"Development · adjustment round {work_item.review_round}"
@@ -2413,6 +2863,7 @@ def build_agentic_workflow_graph(checkpointer=None):
     graph.add_node("plan_review", plan_review_node)
     graph.add_node("ask_user", questions_node)
     graph.add_node("develop", develop_node)
+    graph.add_node("review_response", review_response_node)
     graph.add_node("collect_files", collect_files_node)
     graph.add_node("review", review_node)
     graph.add_node("adjust", adjust_node)
@@ -2430,6 +2881,7 @@ def build_agentic_workflow_graph(checkpointer=None):
             "plan_review": "plan_review",
             "ask_user": "ask_user",
             "develop": "develop",
+            "review_response": "review_response",
             "collect_files": "collect_files",
             "review": "review",
             "adjust": "adjust",
@@ -2442,6 +2894,7 @@ def build_agentic_workflow_graph(checkpointer=None):
         "plan",
         "plan_review",
         "develop",
+        "review_response",
         "collect_files",
         "review",
         "adjust",
@@ -2544,7 +2997,7 @@ def _persist_workflow_interrupt(
     )
 
 
-def _stream_workflow(work_item_id: int, graph_input: dict[str, Any] | Command | None) -> None:
+def _stream_workflow(work_item_id: int, graph_input: WorkflowState | Command | None) -> None:
     with SessionLocal() as db:
         work_item = db.get(WorkItem, work_item_id)
         if work_item is None:
@@ -2553,7 +3006,7 @@ def _stream_workflow(work_item_id: int, graph_input: dict[str, Any] | Command | 
 
     with _workflow_checkpointer() as checkpointer:
         workflow_graph = build_agentic_workflow_graph(checkpointer)
-        for chunk in workflow_graph.stream(graph_input, config=_workflow_config(thread_id)):
+        for chunk in workflow_graph.stream(graph_input, config=cast(Any, _workflow_config(thread_id))):
             interrupts = _chunk_interrupts(chunk)
             if not interrupts:
                 continue

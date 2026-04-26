@@ -9,7 +9,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TextIO, cast
 
 from sqlalchemy.orm import Session
 
@@ -45,6 +45,7 @@ class AgentRunRequest:
     parse_claude_stream: bool = False
     redact_command_last_arg: bool = True
     use_no_output_timeout: bool = True
+    emit_completion_event: bool = True
 
 
 class AgentRunner(Protocol):
@@ -147,7 +148,10 @@ def parse_claude_stream_event(line: str) -> ClaudeStreamEvent | None:
         )
 
     if event_type == "assistant":
-        message = event.get("message") if isinstance(event.get("message"), dict) else {}
+        message_value = event.get("message")
+        if not isinstance(message_value, dict):
+            return None
+        message: dict[str, Any] = message_value
         blocks = _content_blocks(message.get("content"))
         texts = [str(block.get("text") or "").strip() for block in blocks if block.get("type") == "text"]
         texts = [text for text in texts if text]
@@ -166,7 +170,10 @@ def parse_claude_stream_event(line: str) -> ClaudeStreamEvent | None:
             )
 
     if event_type == "user":
-        message = event.get("message") if isinstance(event.get("message"), dict) else {}
+        message_value = event.get("message")
+        if not isinstance(message_value, dict):
+            return None
+        message: dict[str, Any] = message_value
         blocks = _content_blocks(message.get("content"))
         result_blocks = [block for block in blocks if block.get("type") == "tool_result"]
         if result_blocks:
@@ -252,6 +259,7 @@ class CliAgentRunner:
             no_output_timeout=no_output_timeout,
             parse_claude_stream=request.parse_claude_stream,
             redact_command_last_arg=request.redact_command_last_arg,
+            emit_completion_event=request.emit_completion_event,
         )
 
 
@@ -269,6 +277,7 @@ def _run_streamed_process(
     no_output_timeout: float | None = None,
     parse_claude_stream: bool = False,
     redact_command_last_arg: bool = True,
+    emit_completion_event: bool = True,
 ) -> StreamedProcessResult:
     command_text = _format_command(command, redact_last_arg=redact_command_last_arg)
     create_graph_event(
@@ -385,7 +394,8 @@ def _run_streamed_process(
                 )
             for key, _ in selector.select(timeout=0.25):
                 stream_name = key.data
-                line = key.fileobj.readline()
+                stream = cast(TextIO, key.fileobj)
+                line = stream.readline()
                 if line == "":
                     selector.unregister(key.fileobj)
                     continue
@@ -421,17 +431,18 @@ def _run_streamed_process(
 
     elapsed_ms = int((time.monotonic() - started) * 1000)
     status = "success" if returncode == 0 else "error"
-    create_graph_event(
-        db,
-        work_item.id,
-        node_id,
-        node_label,
-        status,
-        _completion_message(node_id, node_label, returncode),
-        severity=EventSeverity.SUCCESS if returncode == 0 else EventSeverity.ERROR,
-        agent_run_id=agent_run_id,
-        payload_json={"exit_code": returncode, "elapsed_ms": elapsed_ms, "command": command_text},
-    )
+    if returncode != 0 or emit_completion_event:
+        create_graph_event(
+            db,
+            work_item.id,
+            node_id,
+            node_label,
+            status,
+            _completion_message(node_id, node_label, returncode),
+            severity=EventSeverity.SUCCESS if returncode == 0 else EventSeverity.ERROR,
+            agent_run_id=agent_run_id,
+            payload_json={"exit_code": returncode, "elapsed_ms": elapsed_ms, "command": command_text},
+        )
     return StreamedProcessResult(
         returncode=returncode,
         stdout="".join(stdout_parts),

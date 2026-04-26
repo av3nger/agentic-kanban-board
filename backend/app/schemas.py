@@ -104,7 +104,7 @@ class WorkItemUpdate(BaseModel):
     execution_brief: str | None = None
     current_agent_status: str | None = None
     latest_event_summary: str | None = None
-    max_review_rounds: int | None = Field(default=None, ge=0, le=10)
+    max_review_rounds: int | None = Field(default=None, ge=0, le=2)
 
 
 class WorkItemMove(BaseModel):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,9 +21,12 @@ from app.models import (
     AgentRun,
     AgentRunStatus,
     AgentType,
+    CommentAuthorType,
     EventSeverity,
     FindingSeverity,
+    FindingStatus,
     ReviewFinding,
+    TicketComment,
     WorkflowInterrupt,
     WorkflowInterruptStatus,
     WorkItem,
@@ -30,7 +34,10 @@ from app.models import (
 )
 from app.services import recover_interrupted_workflows
 from app.workflow import (
+    WorkflowPermissionRequired,
     _answered_question_keys,
+    _build_claude_prompt,
+    _build_codex_prompt,
     _claude_build_command,
     _claude_plan_command,
     _codex_plan_review_command,
@@ -38,12 +45,28 @@ from app.workflow import (
     _completion_message,
     _cto_command,
     _detect_permission_blocked_output,
+    _git_diff_for_review,
     _questions_for_human_input,
     guardrails_node,
+    plan_node,
     plan_review_node,
+    run_claude,
     run_claude_plan,
     run_codex_plan_review,
+    run_codex_review,
 )
+
+
+def run_guardrails_for_test(state: dict[str, Any]) -> dict[str, Any]:
+    return cast(dict[str, Any], guardrails_node(cast(Any, state)))
+
+
+def run_plan_for_test(state: dict[str, Any]) -> dict[str, Any]:
+    return cast(dict[str, Any], plan_node(cast(Any, state)))
+
+
+def run_plan_review_for_test(state: dict[str, Any]) -> dict[str, Any]:
+    return cast(dict[str, Any], plan_review_node(cast(Any, state)))
 
 
 def test_agent_phase_commands_use_requested_default_models_and_efforts(monkeypatch) -> None:
@@ -172,6 +195,86 @@ def test_permission_blocked_claude_output_is_detected() -> None:
     output = "Claude reports that no code changes were made because file write/edit operations were blocked."
 
     assert _detect_permission_blocked_output(output, "") == output
+
+
+def test_successful_streamed_claude_run_ignores_stale_stdout_permission_text(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    stale_stdout = "Earlier transcript: no code changes were made because file write/edit operations were blocked."
+
+    def fake_run_agent_command(*args, **kwargs) -> StreamedProcessResult:
+        return StreamedProcessResult(
+            returncode=0,
+            stdout=stale_stdout,
+            stderr="",
+            structured_output='{"summary":"Implementation complete","files":["app.py"],"checks":[]}',
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Ignore stale permission text")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: implement safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        run = run_claude(
+            db,
+            item,
+            {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+            {"verdict": "ok", "summary": "Plan is actionable"},
+        )
+
+        assert run.status == AgentRunStatus.COMPLETED
+
+
+def test_streamed_permission_request_does_not_emit_development_success(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    script = """
+import json
+print(json.dumps({
+    "type": "result",
+    "result": "Claude reports that no code changes were made because file write operations were blocked.",
+}))
+"""
+
+    monkeypatch.setattr(
+        "app.workflow._claude_build_command",
+        lambda prompt, worktree_path=None: [sys.executable, "-c", script],
+    )
+    monkeypatch.setattr("app.workflow._command_uses_claude_stream_json", lambda command: True)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Permission does not look complete")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: implement safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        with pytest.raises(WorkflowPermissionRequired):
+            run_claude(
+                db,
+                item,
+                {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+                {"verdict": "ok", "summary": "Plan is actionable"},
+            )
+
+        development_successes = [
+            event
+            for event in db.query(AgentEvent).filter(AgentEvent.work_item_id == item.id).all()
+            if event.event_type == "graph_node_completed"
+            and (event.payload_json or {}).get("node_id") == "claude_development"
+        ]
+
+    assert development_successes == []
 
 
 def test_agent_no_output_timeout_defaults_to_five_minute_watchdog(monkeypatch) -> None:
@@ -412,6 +515,21 @@ def test_project_branches_lists_saved_repo_branches(client: TestClient, tmp_path
 
     assert response.status_code == 200
     assert response.json()["branches"] == ["feature/cleanup", "main"]
+
+
+def test_git_diff_for_review_includes_untracked_file_contents(tmp_path: Path) -> None:
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    (repo_path / "tests").mkdir()
+    (repo_path / "tests" / "test_new_behavior.py").write_text(
+        "def test_new_behavior():\n    assert True\n"
+    )
+
+    diff = _git_diff_for_review(str(repo_path))
+
+    assert "Untracked file contents:" in diff
+    assert "tests/test_new_behavior.py" in diff
+    assert "def test_new_behavior" in diff
 
 
 def test_project_branches_requires_configured_repo(client: TestClient) -> None:
@@ -946,7 +1064,7 @@ def test_guardrails_route_empty_plan_back_to_planning(client: TestClient, tmp_pa
         "plan_review": {"verdict": "ok", "summary": "ok"},
     }
 
-    routed = guardrails_node(state)
+    routed = run_guardrails_for_test(state)
 
     assert routed["guarded_action"] == "plan"
     assert "actionable plan" in routed["guardrail_reason"]
@@ -978,10 +1096,160 @@ def test_guardrails_route_revise_plan_review_back_to_planning(
         },
     }
 
-    routed = guardrails_node(state)
+    routed = run_guardrails_for_test(state)
 
     assert routed["guarded_action"] == "plan"
     assert "revision" in routed["guardrail_reason"]
+
+
+def test_guardrails_advance_after_plan_revision_cap_with_actionable_revised_plan(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Stop plan loop")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan once."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "plan",
+        "worktree_ready": True,
+        "plan_revision_count": 1,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {
+            "verdict": "revise",
+            "summary": "Still too broad",
+            "recommendations": ["Narrow the scope"],
+        },
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "develop"
+    assert "plan revision limit" in routed["guardrail_reason"]
+    assert "Codex review concerns" in routed["guardrail_reason"]
+
+
+def test_plan_node_increments_plan_revision_count(client: TestClient, monkeypatch) -> None:
+    def fake_run_claude_plan(*args):
+        return {"summary": "revised", "steps": ["Implement the fix"], "questions_for_user": []}
+
+    monkeypatch.setattr("app.workflow.run_claude_plan", fake_run_claude_plan)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Count plan revision")
+
+    updated = run_plan_for_test(
+        {
+            "work_item_id": ticket["id"],
+            "plan_revision_count": 0,
+            "plan": {"summary": "old", "steps": ["Do too much"], "questions_for_user": []},
+            "plan_review": {"verdict": "revise", "summary": "Revise scope"},
+        }
+    )
+
+    assert updated["plan_revision_count"] == 1
+
+
+def test_guardrails_block_nonactionable_plan_after_revision_cap(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Stop bad plan")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan once."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "plan",
+        "worktree_ready": True,
+        "plan_revision_count": 1,
+        "plan": {"summary": "still empty", "steps": [], "questions_for_user": []},
+        "plan_review": {
+            "verdict": "revise",
+            "summary": "Plan is still not actionable",
+        },
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "block"
+    assert "not actionable" in routed["guardrail_reason"]
+
+
+def test_guardrails_collects_files_after_capped_plan_revise_development(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Collect after capped plan")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: build once."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "collect_files",
+        "worktree_ready": True,
+        "plan_revision_count": 1,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {
+            "verdict": "revise",
+            "summary": "Remaining concerns should be passed into development.",
+        },
+        "developed": True,
+        "files_collected": False,
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "collect_files"
+    assert "changed files" in routed["guardrail_reason"]
+
+
+def test_guardrails_routes_repeated_develop_after_development_to_collect_files(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="No second develop")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: build once."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "develop",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": False,
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "collect_files"
+    assert "already complete" in routed["guardrail_reason"]
 
 
 def test_guardrails_allow_development_after_ok_plan_review(
@@ -1006,9 +1274,372 @@ def test_guardrails_allow_development_after_ok_plan_review(
         "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
     }
 
-    routed = guardrails_node(state)
+    routed = run_guardrails_for_test(state)
 
     assert routed["guarded_action"] == "develop"
+
+
+def test_guardrails_route_repeated_collect_files_to_review(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Stop collect loop")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "collect_files",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": True,
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "review"
+    assert "already collected" in routed["guardrail_reason"]
+
+
+def test_guardrails_route_review_to_collect_files_before_review(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Collect before review")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "review",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": False,
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "collect_files"
+    assert "changed files" in routed["guardrail_reason"]
+
+
+def test_guardrails_route_human_review_without_agent_review_to_review(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Review before human")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "human_review",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": True,
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "review"
+    assert "agent review" in routed["guardrail_reason"]
+
+
+def test_guardrails_route_first_review_findings_to_review_response(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Respond to review")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        item.review_round = 0
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "human_review",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": True,
+        "review": {
+            "verdict": "pass",
+            "summary": "Review found follow-up feedback.",
+            "findings": [
+                {
+                    "title": "Questionable edge case",
+                    "description": "Consider a safer production path.",
+                    "severity": "medium",
+                    "blocking": False,
+                }
+            ],
+        },
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "review_response"
+    assert "review feedback" in routed["guardrail_reason"]
+
+
+def test_guardrails_allow_second_review_with_nonblocking_findings_to_human_review(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Second review decision")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        item.review_round = 1
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "human_review",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": True,
+        "review": {
+            "verdict": "pass",
+            "summary": "Reviewer accepts the response with advisory notes.",
+            "findings": [
+                {"title": "Document manual test", "severity": "low", "blocking": False}
+            ],
+        },
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "human_review"
+
+
+def test_guardrails_allow_second_review_response_before_cap(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Second response allowed")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        item.review_round = 1
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "review_response",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": True,
+        "review": {
+            "verdict": "fail",
+            "summary": "Still unsafe.",
+            "findings": [
+                {"title": "Production bug remains", "severity": "high", "blocking": True}
+            ],
+        },
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "review_response"
+
+
+def test_guardrails_block_human_review_after_two_response_rounds_if_blocking_findings_remain(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Blocking second review")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        item.review_round = 2
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "human_review",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": True,
+        "review": {
+            "verdict": "fail",
+            "summary": "Still unsafe.",
+            "findings": [
+                {"title": "Production bug remains", "severity": "high", "blocking": True}
+            ],
+        },
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "block"
+    assert "blocking" in routed["guardrail_reason"]
+
+
+def test_claude_review_response_prompt_can_push_back_on_review_feedback(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Prompt response")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: respond well."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        prompt = _build_claude_prompt(
+            db,
+            item,
+            {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+            {"verdict": "ok", "summary": "Plan is actionable"},
+            review_feedback={
+                "findings": [
+                    {
+                        "title": "Avoid permanent skip on transient API failures",
+                        "description": "API exceptions should stay retryable.",
+                        "severity": "medium",
+                        "blocking": False,
+                        "suggested_fix": "Only skip deterministic safety failures.",
+                    }
+                ]
+            },
+        )
+
+    assert "This is not a blind fix pass" in prompt
+    assert "Push back" in prompt
+    assert "Do not over-engineer" in prompt
+    assert "existing code patterns" in prompt
+    assert "Avoid permanent skip on transient API failures" in prompt
+
+
+def test_codex_followup_review_prompt_includes_prior_findings_and_pushback_instruction(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Review pushback")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review well."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        db.add(
+            ReviewFinding(
+                work_item_id=ticket["id"],
+                title="Transient API failures are skipped",
+                description="Permanent skip may hide outages.",
+                severity=FindingSeverity.MEDIUM,
+                blocking=False,
+            )
+        )
+        db.commit()
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        prompt = _build_codex_prompt(db, item, "Git diff:\n...")
+
+    assert "Prior Review Feedback To Re-check" in prompt
+    assert "Transient API failures are skipped" in prompt
+    assert "pushback" in prompt
+
+
+def test_codex_review_supersedes_prior_open_findings(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+
+    def fake_run_agent_command(*args) -> StreamedProcessResult:
+        return StreamedProcessResult(
+            returncode=0,
+            stdout=(
+                '{"verdict":"pass","summary":"Follow-up review complete",'
+                '"findings":[{"title":"Manual verification remains","description":"Run staging check",'
+                '"severity":"low","blocking":false}],"decisions":[]}'
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client, repo_path=str(repo_path), base_branch="main")
+    ticket = create_ticket(client, project["id"], title="Supersede findings")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review well."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(repo_path)
+        old_finding = ReviewFinding(
+            work_item_id=ticket["id"],
+            title="Old medium finding",
+            description="Should be superseded by the next review.",
+            severity=FindingSeverity.MEDIUM,
+            blocking=False,
+        )
+        db.add(old_finding)
+        db.commit()
+        old_finding_id = old_finding.id
+
+        review = run_codex_review(db, item)
+
+        db.refresh(old_finding)
+        new_findings = (
+            db.query(ReviewFinding)
+            .filter(ReviewFinding.work_item_id == item.id, ReviewFinding.id != old_finding_id)
+            .all()
+        )
+
+    assert review["verdict"] == "pass"
+    assert old_finding.status == FindingStatus.RESOLVED
+    assert [finding.title for finding in new_findings] == ["Manual verification remains"]
 
 
 def test_codex_plan_review_disables_silence_watchdog(
@@ -1143,6 +1774,54 @@ def test_answered_fallback_review_question_is_not_reasked(client: TestClient) ->
     assert questions == []
 
 
+def test_questions_for_human_input_strips_internal_system_reminders() -> None:
+    questions = _questions_for_human_input(
+        {"questions_for_user": []},
+        {
+            "verdict": "needs_user",
+            "summary": "Codex reviewed the plan. <system-reminder>Do not show this.</system-reminder>",
+            "questions_for_user": [
+                "Should we proceed? <system-reminder>internal prompt text</system-reminder>",
+            ],
+        },
+    )
+
+    assert questions == ["Should we proceed?"]
+
+
+def test_codex_plan_review_without_parseable_json_fails_instead_of_asking_user(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    def fake_run_agent_command(*args) -> StreamedProcessResult:
+        return StreamedProcessResult(
+            returncode=0,
+            stdout='{"verdict":"revise","summary":"Malformed", "questions_for_user": []',
+            stderr="",
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Malformed review")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review plan."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        with pytest.raises(WorkflowError, match="parseable JSON"):
+            run_codex_plan_review(
+                db,
+                item,
+                {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+            )
+
+        run = db.query(AgentRun).filter(AgentRun.work_item_id == item.id).one()
+        assert run.status == AgentRunStatus.FAILED
+
+
 def test_plan_review_node_does_not_keep_answered_questions_pending(
     client: TestClient, monkeypatch
 ) -> None:
@@ -1170,7 +1849,7 @@ def test_plan_review_node_does_not_keep_answered_questions_pending(
         )
         db.commit()
 
-    updated = plan_review_node(
+    updated = run_plan_review_for_test(
         {
             "work_item_id": ticket["id"],
             "plan": {
@@ -1343,7 +2022,7 @@ def test_answer_questions_requires_pending_interrupt(client: TestClient) -> None
     assert answered.status_code == 400
 
 
-def test_reset_agentic_work_clears_runs_events_and_preserves_human_context(
+def test_reset_agentic_work_removes_worktree_branch_and_comments(
     client: TestClient, tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
@@ -1359,11 +2038,7 @@ def test_reset_agentic_work_clears_runs_events_and_preserves_human_context(
     ticket = create_ticket(client, project["id"], title="Reset me")
     client.post(
         f"/work-items/{ticket['id']}/comments",
-        json={"body": "Keep this note.", "author_type": "human"},
-    )
-    client.post(
-        f"/work-items/{ticket['id']}/comments",
-        json={"body": "Remove this system note.", "author_type": "system"},
+        json={"body": "Remove this human note."},
     )
     client.patch(
         f"/work-items/{ticket['id']}",
@@ -1375,20 +2050,178 @@ def test_reset_agentic_work_clears_runs_events_and_preserves_human_context(
     assert client.get(f"/work-items/{ticket['id']}/events").json()
     assert client.get(f"/work-items/{ticket['id']}/agent-runs").json()
     assert client.get(f"/work-items/{ticket['id']}/test-runs").status_code == 404
+    created_ticket = client.get(f"/work-items/{ticket['id']}").json()
+    worktree_path = Path(created_ticket["worktree_path"])
+    branch_name = created_ticket["branch_name"]
+    assert worktree_path.exists()
+    (worktree_path / "scratch.txt").write_text("discard me\n")
+
+    with SessionLocal() as db:
+        db.add_all(
+            [
+                TicketComment(
+                    work_item_id=ticket["id"],
+                    author_type=CommentAuthorType.AGENT,
+                    body="Remove this agent note.",
+                ),
+                TicketComment(
+                    work_item_id=ticket["id"],
+                    author_type=CommentAuthorType.SYSTEM,
+                    body="Remove this system note.",
+                ),
+            ]
+        )
+        db.commit()
 
     reset = client.post(f"/work-items/{ticket['id']}/reset-agentic-work")
 
     assert reset.status_code == 200, reset.text
     reset_ticket = reset.json()
     assert reset_ticket["status"] == "ready"
+    assert reset_ticket["execution_brief"] == "Goal: verify reset."
+    assert reset_ticket["brief_approved_at"] is not None
     assert reset_ticket["current_agent_status"] is None
     assert reset_ticket["latest_event_summary"] is None
     assert reset_ticket["branch_name"] is None
     assert reset_ticket["worktree_path"] is None
     assert reset_ticket["review_round"] == 0
+    assert not worktree_path.exists()
+    assert branch_name is not None
+    branch_check = subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+        cwd=repo_path,
+        check=False,
+    )
+    assert branch_check.returncode != 0
     assert client.get(f"/work-items/{ticket['id']}/events").json() == []
     assert client.get(f"/work-items/{ticket['id']}/agent-runs").json() == []
     assert client.get(f"/work-items/{ticket['id']}/test-runs").status_code == 404
     assert client.get(f"/work-items/{ticket['id']}/file-changes").json() == []
-    comments = client.get(f"/work-items/{ticket['id']}/comments").json()
-    assert [comment["body"] for comment in comments] == ["Keep this note."]
+    assert client.get(f"/work-items/{ticket['id']}/comments").json() == []
+
+    restarted = client.post(f"/work-items/{ticket['id']}/start-implementation")
+    assert restarted.status_code == 200, restarted.text
+    restarted_ticket = client.get(f"/work-items/{ticket['id']}").json()
+    restarted_worktree = Path(restarted_ticket["worktree_path"])
+    assert restarted_worktree.exists()
+    assert not (restarted_worktree / "scratch.txt").exists()
+
+
+def test_reset_agentic_work_refuses_non_worktree_directory(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    project = create_project(client, repo_path=str(repo_path), base_branch="main")
+    ticket = create_ticket(client, project["id"], title="Unsafe reset")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: fail safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    unsafe_path = tmp_path / ".agentic-project-board" / "worktrees" / f"project-{project['id']}" / "plain-dir"
+    unsafe_path.mkdir(parents=True)
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(unsafe_path)
+        item.branch_name = f"agent/{ticket['id']}-unsafe-reset"
+        db.commit()
+
+    reset = client.post(f"/work-items/{ticket['id']}/reset-agentic-work")
+
+    assert reset.status_code == 400
+    assert "not a git worktree" in reset.text
+    assert unsafe_path.exists()
+
+
+def test_reset_agentic_work_removes_orphaned_default_worktree_after_old_reset(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AGENTIC_FAKE_AGENTS", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    project = create_project(client, repo_path=str(repo_path), base_branch="main")
+    ticket = create_ticket(client, project["id"], title="Reset me")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: verify reset."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    started = client.post(f"/work-items/{ticket['id']}/start-implementation")
+    assert started.status_code == 200, started.text
+    created_ticket = client.get(f"/work-items/{ticket['id']}").json()
+    worktree_path = Path(created_ticket["worktree_path"])
+    branch_name = created_ticket["branch_name"]
+    assert worktree_path.exists()
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = None
+        item.branch_name = None
+        item.status = WorkItemStatus.READY
+        db.commit()
+
+    reset = client.post(f"/work-items/{ticket['id']}/reset-agentic-work")
+
+    assert reset.status_code == 200, reset.text
+    assert not worktree_path.exists()
+    assert branch_name is not None
+    branch_check = subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+        cwd=repo_path,
+        check=False,
+    )
+    assert branch_check.returncode != 0
+
+
+def test_reset_agentic_work_refuses_worktree_path_outside_agent_root(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    project = create_project(client, repo_path=str(repo_path), base_branch="main")
+    ticket = create_ticket(client, project["id"], title="Outside reset")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: fail safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    outside_path = tmp_path / "outside-worktree"
+    outside_path.mkdir()
+    (outside_path / ".git").write_text("gitdir: somewhere\n")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(outside_path)
+        item.branch_name = f"agent/{ticket['id']}-outside-reset"
+        db.commit()
+
+    reset = client.post(f"/work-items/{ticket['id']}/reset-agentic-work")
+
+    assert reset.status_code == 400
+    assert "outside isolated worktree root" in reset.text
+    assert outside_path.exists()
+
+
+def test_reset_agentic_work_refuses_unsafe_branch_before_removing_worktree(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    project = create_project(client, repo_path=str(repo_path), base_branch="main")
+    ticket = create_ticket(client, project["id"], title="Unsafe branch")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: fail safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    worktree_path = tmp_path / ".agentic-project-board" / "worktrees" / f"project-{project['id']}" / "unsafe-branch"
+    worktree_path.parent.mkdir(parents=True)
+    subprocess.run(["git", "branch", "feature/keep", "main"], cwd=repo_path, check=True)
+    subprocess.run(["git", "worktree", "add", str(worktree_path), "feature/keep"], cwd=repo_path, check=True)
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(worktree_path)
+        item.branch_name = "feature/keep"
+        db.commit()
+
+    reset = client.post(f"/work-items/{ticket['id']}/reset-agentic-work")
+
+    assert reset.status_code == 400
+    assert "unsafe branch" in reset.text
+    assert worktree_path.exists()
