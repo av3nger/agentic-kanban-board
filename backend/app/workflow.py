@@ -16,6 +16,7 @@ from langgraph.types import Command, interrupt
 from sqlalchemy import delete, desc, select, update
 from sqlalchemy.orm import Session
 
+from app.agent_artifacts import PlanArtifact, PlanReviewArtifact
 from app.agent_commands import (
     CLAUDE_BUILDER_AGENT_NAME,
     _claude_build_command,
@@ -500,28 +501,11 @@ def _as_string_list(value: Any) -> list[str]:
 
 
 def _normal_plan(raw: dict[str, Any] | None) -> dict[str, Any]:
-    raw = raw if isinstance(raw, dict) else {}
-    return {
-        "summary": _clean_agent_text(raw.get("summary") or "Claude produced an implementation plan."),
-        "steps": _as_string_list(raw.get("steps")),
-        "files_likely_touched": _as_string_list(raw.get("files_likely_touched")),
-        "questions_for_user": _as_string_list(raw.get("questions_for_user")),
-        "assumptions": _as_string_list(raw.get("assumptions")),
-        "risks": _as_string_list(raw.get("risks")),
-        "test_plan": _as_string_list(raw.get("test_plan")),
-    }
+    return PlanArtifact.from_raw(raw).model_dump()
 
 
 def _normal_plan_review(raw: dict[str, Any] | None) -> dict[str, Any]:
-    raw = raw if isinstance(raw, dict) else {}
-    verdict = raw.get("verdict") if raw.get("verdict") in {"ok", "needs_user", "revise", "unsafe"} else "needs_user"
-    return {
-        "verdict": verdict,
-        "summary": _clean_agent_text(raw.get("summary") or "Codex reviewed the plan."),
-        "questions_for_user": _as_string_list(raw.get("questions_for_user")),
-        "risks": _as_string_list(raw.get("risks")),
-        "recommendations": _as_string_list(raw.get("recommendations")),
-    }
+    return PlanReviewArtifact.from_raw(raw).model_dump()
 
 
 def _numbered_section(title: str, items: list[str]) -> list[str]:
