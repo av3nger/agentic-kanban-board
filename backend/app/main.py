@@ -226,8 +226,8 @@ async def stream_project_events(
 
     async def event_generator():
         last_id = _last_event_id_from_request(request)
-        with SessionLocal() as db:
-            if last_id is None:
+        if last_id is None:
+            with SessionLocal() as db:
                 last_id = (
                     db.scalar(
                         select(AgentEvent.id)
@@ -238,22 +238,28 @@ async def stream_project_events(
                     )
                     or 0
                 )
-            while not await request.is_disconnected():
+                db.rollback()
+        while not await request.is_disconnected():
+            with SessionLocal() as db:
                 events = db.scalars(
                     select(AgentEvent)
                     .join(WorkItem, AgentEvent.work_item_id == WorkItem.id)
                     .where(WorkItem.project_id == project_id, AgentEvent.id > last_id)
                     .order_by(AgentEvent.id)
                 ).all()
-                for event in events:
-                    last_id = event.id
-                    if not _event_visible_by_default(event, include_debug):
-                        continue
-                    data = AgentEventRead.model_validate(event).model_dump_json()
-                    yield f"id: {event.id}\nevent: agent_event\ndata: {data}\n\n"
-                if once:
-                    return
-                await asyncio.sleep(1)
+                payloads = [
+                    (event.id, AgentEventRead.model_validate(event).model_dump_json())
+                    for event in events
+                    if _event_visible_by_default(event, include_debug)
+                ]
+                latest_seen = events[-1].id if events else last_id
+                db.rollback()
+            for event_id, data in payloads:
+                yield f"id: {event_id}\nevent: agent_event\ndata: {data}\n\n"
+            last_id = latest_seen
+            if once:
+                return
+            await asyncio.sleep(1)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
@@ -587,23 +593,30 @@ async def stream_events(
         last_id = _last_event_id_from_request(request) or 0
         with SessionLocal() as db:
             if db.get(WorkItem, work_item_id) is None:
+                db.rollback()
                 yield "event: error\ndata: {\"detail\":\"Work item not found\"}\n\n"
                 return
-            while not await request.is_disconnected():
+            db.rollback()
+        while not await request.is_disconnected():
+            with SessionLocal() as db:
                 events = db.scalars(
                     select(AgentEvent)
                     .where(AgentEvent.work_item_id == work_item_id, AgentEvent.id > last_id)
                     .order_by(AgentEvent.id)
                 ).all()
-                for event in events:
-                    last_id = event.id
-                    if not _event_visible_by_default(event, include_debug):
-                        continue
-                    data = AgentEventRead.model_validate(event).model_dump_json()
-                    yield f"id: {event.id}\nevent: agent_event\ndata: {data}\n\n"
-                if once:
-                    return
-                await asyncio.sleep(1)
+                payloads = [
+                    (event.id, AgentEventRead.model_validate(event).model_dump_json())
+                    for event in events
+                    if _event_visible_by_default(event, include_debug)
+                ]
+                latest_seen = events[-1].id if events else last_id
+                db.rollback()
+            for event_id, data in payloads:
+                yield f"id: {event_id}\nevent: agent_event\ndata: {data}\n\n"
+            last_id = latest_seen
+            if once:
+                return
+            await asyncio.sleep(1)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
 
