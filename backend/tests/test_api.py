@@ -19,11 +19,13 @@ from app.agent_runners import (
 )
 from app.database import SessionLocal
 from app.models import (
+    AgentDecision,
     AgentEvent,
     AgentRun,
     AgentRunStatus,
     AgentType,
     CommentAuthorType,
+    DecisionType,
     EventSeverity,
     FindingSeverity,
     FindingStatus,
@@ -1275,6 +1277,41 @@ def test_human_approval_is_required_for_done(client: TestClient) -> None:
     approved = client.post(f"/work-items/{ticket['id']}/approve-done", json={"comment": "Accepted"})
     assert approved.status_code == 200
     assert approved.json()["status"] == "done"
+
+
+def test_reject_clears_workflow_thread_before_revision(
+    client: TestClient, monkeypatch
+) -> None:
+    calls: list[int] = []
+
+    def fake_execute_workflow(work_item_id: int) -> None:
+        calls.append(work_item_id)
+
+    monkeypatch.setattr("app.main.execute_workflow", fake_execute_workflow)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.status = WorkItemStatus.HUMAN_REVIEW
+        item.workflow_thread_id = "completed-thread"
+        db.commit()
+
+    response = client.post(f"/work-items/{ticket['id']}/reject", json={"comment": "Needs revision"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "in_development"
+    assert calls == [ticket["id"]]
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        assert item.workflow_thread_id is None
+        comment = db.query(TicketComment).filter(TicketComment.work_item_id == item.id).one()
+        assert comment.body == "Needs revision"
+        decision = db.query(AgentDecision).filter(AgentDecision.work_item_id == item.id).one()
+        assert decision.decision_type == DecisionType.HUMAN_OVERRIDE
+        assert decision.blocking is True
+        assert decision.rationale == "Needs revision"
 
 
 def test_reject_invalid_project_id(client: TestClient) -> None:

@@ -511,6 +511,7 @@ def reject_work_item(
     )
     item.status = WorkItemStatus.IN_DEVELOPMENT
     item.current_agent_status = "Revision queued"
+    item.workflow_thread_id = None
     db.commit()
     create_event(
         db,
