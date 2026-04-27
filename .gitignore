@@ -9,3 +9,5 @@ dist/
 .env
 *.pyc
 .idea
+backend/agentic_project_board.egg-info
+frontend/package-lock.json
