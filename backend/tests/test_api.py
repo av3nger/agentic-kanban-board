@@ -10,6 +10,13 @@ from typing import Any, cast
 import pytest
 from fastapi.testclient import TestClient
 
+from app.agent_commands import (
+    _claude_build_command,
+    _claude_plan_command,
+    _codex_plan_review_command,
+    _codex_review_command,
+    _cto_command,
+)
 from app.agent_runners import (
     AgentRunRequest,
     CliAgentRunner,
@@ -42,12 +49,7 @@ from app.workflow import (
     _answered_question_keys,
     _build_claude_prompt,
     _build_codex_prompt,
-    _claude_build_command,
-    _claude_plan_command,
-    _codex_plan_review_command,
-    _codex_review_command,
     _completion_message,
-    _cto_command,
     _detect_permission_blocked_output,
     _git_diff_for_review,
     _questions_for_human_input,
