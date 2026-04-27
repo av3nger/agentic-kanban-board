@@ -16,7 +16,12 @@ from langgraph.types import Command, interrupt
 from sqlalchemy import delete, desc, select, update
 from sqlalchemy.orm import Session
 
-from app.agent_artifacts import PlanArtifact, PlanReviewArtifact
+from app.agent_artifacts import (
+    ImplementationArtifact,
+    ImplementationReviewArtifact,
+    PlanArtifact,
+    PlanReviewArtifact,
+)
 from app.agent_commands import (
     CLAUDE_BUILDER_AGENT_NAME,
     _claude_build_command,
@@ -554,12 +559,6 @@ def _format_plan_review_for_trace(review: dict[str, Any]) -> str:
     return "\n".join(sections)
 
 
-def _as_artifact_dict_list(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, dict)]
-
-
 def _artifact_item_text(item: Any) -> str:
     if isinstance(item, dict):
         title = _clean_agent_text(item.get("title") or item.get("summary") or item.get("type") or "Item")
@@ -577,15 +576,7 @@ def _artifact_item_list(value: Any) -> list[str]:
 
 
 def _normal_implementation_artifact(raw: dict[str, Any] | None) -> dict[str, Any]:
-    raw = raw if isinstance(raw, dict) else {}
-    return {
-        "summary": _clean_agent_text(raw.get("summary") or "Implementation completed."),
-        "findings_addressed": _as_string_list(raw.get("findings_addressed")),
-        "findings_pushed_back": _as_artifact_dict_list(raw.get("findings_pushed_back")),
-        "files_changed": _as_string_list(raw.get("files_changed") or raw.get("files")),
-        "commands_run": _as_string_list(raw.get("commands_run")),
-        "checks_run": _as_string_list(raw.get("checks_run") or raw.get("checks")),
-    }
+    return ImplementationArtifact.from_raw(raw).model_dump()
 
 
 def _format_implementation_for_trace(artifact: dict[str, Any]) -> str:
@@ -1644,31 +1635,7 @@ Diff:
 
 
 def _normal_review(raw: dict[str, Any] | None) -> dict[str, Any]:
-    if not isinstance(raw, dict):
-        return {
-            "verdict": "needs_human",
-            "summary": "Codex did not return parseable JSON.",
-            "findings": [],
-            "decisions": [
-                {
-                    "type": DecisionType.UNRESOLVED_QUESTION.value,
-                    "summary": "Codex review output could not be parsed as structured JSON.",
-                    "rationale": None,
-                    "blocking": True,
-                }
-            ],
-        }
-    verdict = raw.get("verdict") if raw.get("verdict") in {"pass", "fail", "needs_human"} else "needs_human"
-    raw_findings = raw.get("findings")
-    raw_decisions = raw.get("decisions")
-    findings: list[Any] = raw_findings if isinstance(raw_findings, list) else []
-    decisions: list[Any] = raw_decisions if isinstance(raw_decisions, list) else []
-    return {
-        "verdict": verdict,
-        "summary": str(raw.get("summary") or "Codex review completed."),
-        "findings": [finding for finding in findings if isinstance(finding, dict)],
-        "decisions": [decision for decision in decisions if isinstance(decision, dict)],
-    }
+    return ImplementationReviewArtifact.from_raw(raw).model_dump()
 
 
 def _normal_finding_severity(value: str | None) -> FindingSeverity:
