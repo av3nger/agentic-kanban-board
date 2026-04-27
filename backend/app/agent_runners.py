@@ -46,6 +46,7 @@ class AgentRunRequest:
     redact_command_last_arg: bool = True
     use_no_output_timeout: bool = True
     emit_completion_event: bool = True
+    emit_output_events: bool = True
 
 
 class AgentRunner(Protocol):
@@ -207,6 +208,14 @@ def parse_claude_stream_event(line: str) -> ClaudeStreamEvent | None:
     )
 
 
+def _is_claude_stream_json_line(line: str) -> bool:
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(event, dict) and isinstance(event.get("type"), str)
+
+
 def _terminate_started_process(process: subprocess.Popen[str], *, grace_seconds: float = 2.0) -> None:
     if process.poll() is not None:
         return
@@ -260,6 +269,7 @@ class CliAgentRunner:
             parse_claude_stream=request.parse_claude_stream,
             redact_command_last_arg=request.redact_command_last_arg,
             emit_completion_event=request.emit_completion_event,
+            emit_output_events=request.emit_output_events,
         )
 
 
@@ -278,6 +288,7 @@ def _run_streamed_process(
     parse_claude_stream: bool = False,
     redact_command_last_arg: bool = True,
     emit_completion_event: bool = True,
+    emit_output_events: bool = True,
 ) -> StreamedProcessResult:
     command_text = _format_command(command, redact_last_arg=redact_command_last_arg)
     create_graph_event(
@@ -346,6 +357,10 @@ def _run_streamed_process(
         elapsed = time.monotonic() - last_flush
         if not force and len(combined) < 4096 and elapsed < 0.75:
             return
+        if not emit_output_events:
+            pending_chunks.clear()
+            last_flush = time.monotonic()
+            return
         streams = sorted({stream for stream, _ in pending_chunks})
         create_graph_event(
             db,
@@ -370,6 +385,8 @@ def _run_streamed_process(
             assistant_text_parts.append(event.assistant_text)
         if event.result_text:
             result_text = event.result_text
+        if not emit_output_events:
+            return True
         create_graph_event(
             db,
             work_item.id,
@@ -404,7 +421,12 @@ def _run_streamed_process(
                     stdout_parts.append(line)
                 else:
                     stderr_parts.append(line)
-                if parse_claude_stream and stream_name == "stdout" and emit_claude_event(line):
+                if parse_claude_stream and stream_name == "stdout":
+                    if emit_claude_event(line):
+                        continue
+                    if _is_claude_stream_json_line(line):
+                        continue
+                if not emit_output_events:
                     continue
                 pending_chunks.append((stream_name, line))
                 flush_output()
@@ -447,7 +469,8 @@ def _run_streamed_process(
         returncode=returncode,
         stdout="".join(stdout_parts),
         stderr="".join(stderr_parts),
-        structured_output=result_text or "\n".join(assistant_text_parts) or None,
+        structured_output="\n".join([*assistant_text_parts, *([result_text] if result_text else [])]).strip()
+        or None,
     )
 
 

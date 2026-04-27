@@ -17,6 +17,7 @@ from app.models import (
     AgentEvent,
     AgentRun,
     AgentRunStatus,
+    AgentType,
     CommentAuthorType,
     DecisionSource,
     DecisionType,
@@ -32,12 +33,14 @@ from app.models import (
     WorkItemStatus,
     utcnow,
 )
+from app.sanitization import clean_visible_text, sanitize_visible_payload
 from app.schemas import (
     BlockingFindingPreviewRead,
     DirectoryEntryRead,
     DirectoryListingRead,
     PendingHumanInputRead,
     ProjectSummary,
+    WorkflowMetricsRead,
     WorkItemRead,
 )
 
@@ -144,6 +147,38 @@ def work_item_to_read(db: Session, work_item: WorkItem) -> WorkItemRead:
     read.pending_human_input = pending_human_input_for_work_item(db, work_item.id)
     read.can_resume_workflow = can_resume_workflow(db, work_item, read.pending_human_input is not None)
     return read
+
+
+def _run_duration_seconds(run: AgentRun) -> float:
+    if run.started_at is None or run.completed_at is None:
+        return 0.0
+    return max(0.0, round((run.completed_at - run.started_at).total_seconds(), 1))
+
+
+def workflow_metrics_for_work_item(db: Session, work_item: WorkItem) -> WorkflowMetricsRead:
+    runs = db.scalars(select(AgentRun).where(AgentRun.work_item_id == work_item.id)).all()
+    runtime_by_type = {agent_type.value: 0.0 for agent_type in AgentType}
+    total_runtime = 0.0
+    for run in runs:
+        duration = _run_duration_seconds(run)
+        total_runtime += duration
+        runtime_by_type[run.agent_type.value] = round(runtime_by_type.get(run.agent_type.value, 0.0) + duration, 1)
+
+    total_runtime = round(total_runtime, 1)
+    return WorkflowMetricsRead(
+        work_item_id=work_item.id,
+        agent_run_count=len(runs),
+        agent_runtime_seconds=total_runtime,
+        agent_runtime_seconds_by_type=runtime_by_type,
+        event_count=_count(db, select(func.count(AgentEvent.id)).where(AgentEvent.work_item_id == work_item.id)),
+        raw_output_event_count=_count(
+            db,
+            select(func.count(AgentEvent.id)).where(
+                AgentEvent.work_item_id == work_item.id,
+                AgentEvent.event_type == "graph_node_output",
+            ),
+        ),
+    )
 
 
 def _as_string_list(value: Any) -> list[str]:
@@ -310,6 +345,11 @@ def create_event(
     work_item = db.get(WorkItem, work_item_id)
     if work_item is None:
         raise ValueError(f"Work item {work_item_id} no longer exists")
+    message = clean_visible_text(message)
+    payload_json = sanitize_visible_payload(payload_json) if payload_json is not None else None
+    current_agent_status = (
+        clean_visible_text(current_agent_status) if current_agent_status is not None else None
+    )
 
     event = AgentEvent(
         work_item_id=work_item_id,

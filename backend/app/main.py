@@ -48,6 +48,7 @@ from app.schemas import (
     RejectRequest,
     ReviewFindingRead,
     StartImplementationResponse,
+    WorkflowMetricsRead,
     WorkItemCreate,
     WorkItemMove,
     WorkItemRead,
@@ -75,6 +76,7 @@ from app.services import (
     validate_ready_for_implementation,
     validate_resume_ready,
     work_item_to_read,
+    workflow_metrics_for_work_item,
 )
 from app.services import (
     cancel_agent_run as cancel_agent_run_service,
@@ -197,8 +199,19 @@ def _is_low_level_claude_debug_event(event: AgentEvent) -> bool:
     )
 
 
+def _is_raw_graph_output_event(event: AgentEvent) -> bool:
+    if event.event_type != "graph_node_output":
+        return False
+    payload = event.payload_json or {}
+    if payload.get("display") == "artifact" or payload.get("artifact_type"):
+        return False
+    return isinstance(payload.get("chunk"), str)
+
+
 def _event_visible_by_default(event: AgentEvent, include_debug: bool) -> bool:
-    return include_debug or not _is_low_level_claude_debug_event(event)
+    return include_debug or not (
+        _is_low_level_claude_debug_event(event) or _is_raw_graph_output_event(event)
+    )
 
 
 @app.get("/projects/{project_id}/events/stream")
@@ -262,6 +275,12 @@ def create_work_item(project_id: int, payload: WorkItemCreate, db: Session = Dep
 def get_work_item(work_item_id: int, db: Session = Depends(get_db)) -> WorkItemRead:
     item = get_work_item_or_404(db, work_item_id)
     return work_item_to_read(db, item)
+
+
+@app.get("/work-items/{work_item_id}/workflow-metrics", response_model=WorkflowMetricsRead)
+def get_workflow_metrics(work_item_id: int, db: Session = Depends(get_db)) -> WorkflowMetricsRead:
+    item = get_work_item_or_404(db, work_item_id)
+    return workflow_metrics_for_work_item(db, item)
 
 
 @app.patch("/work-items/{work_item_id}", response_model=WorkItemRead)

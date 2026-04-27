@@ -171,6 +171,15 @@ export interface FileChange {
   updated_at: string
 }
 
+export interface WorkflowMetrics {
+  work_item_id: number
+  agent_run_count: number
+  agent_runtime_seconds: number
+  agent_runtime_seconds_by_type: Record<AgentType, number>
+  event_count: number
+  raw_output_event_count: number
+}
+
 export class ApiError extends Error {
   status: number
 
@@ -270,6 +279,8 @@ export const api = {
     request<ReviewFinding>(`/review-findings/${findingId}/dismiss`, { method: 'POST' }),
   listDecisions: (workItemId: number) => request<AgentDecision[]>(`/work-items/${workItemId}/decisions`),
   listAgentRuns: (workItemId: number) => request<AgentRun[]>(`/work-items/${workItemId}/agent-runs`),
+  getWorkflowMetrics: (workItemId: number) =>
+    request<WorkflowMetrics>(`/work-items/${workItemId}/workflow-metrics`),
   cancelRun: (agentRunId: number) =>
     request<AgentRun>(`/agent-runs/${agentRunId}/cancel`, { method: 'POST' }),
   listFileChanges: (workItemId: number) => request<FileChange[]>(`/work-items/${workItemId}/file-changes`),

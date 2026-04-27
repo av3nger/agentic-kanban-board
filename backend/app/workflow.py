@@ -74,7 +74,7 @@ class WorkflowPermissionRequired(RuntimeError):
 
 
 GRAPH_NODES = {
-    "cto_decision": "CTO Decision",
+    "cto_decision": "Route Decision",
     "guardrails": "Guardrails",
     "prepare_worktree": "Prepare Worktree",
     "claude_plan": "Plan",
@@ -117,6 +117,7 @@ CTO_ACTIONS = {
 DEVELOPMENT_GATED_ACTIONS = {"develop", "review_response", "collect_files", "review", "adjust", "human_review"}
 PLAN_REVISION_LIMIT = 1
 POST_DEVELOPMENT_REVISION_LIMIT = 2
+REVIEW_RESPONSE_SEVERITIES = {"medium", "high", "critical"}
 
 
 class WorkflowState(TypedDict):
@@ -183,6 +184,11 @@ def _agent_timeout() -> int:
 
 def _fake_agents_enabled() -> bool:
     return os.getenv("AGENTIC_FAKE_AGENTS", "").lower() in {"1", "true", "yes", "on"}
+
+
+def _supervisor_routing_mode() -> str:
+    value = os.getenv("SUPERVISOR_ROUTING_MODE", "deterministic").strip().lower()
+    return "llm" if value in {"llm", "claude", "agent"} else "deterministic"
 
 
 def _env_enabled(name: str, default: bool = False) -> bool:
@@ -675,6 +681,29 @@ def _clean_agent_text(value: Any) -> str:
     return " ".join(text.strip().split())
 
 
+def _clean_error_text(value: Any) -> str:
+    cleaned = _clean_agent_text(value)
+    return _truncate(cleaned, 1600) or "Workflow failed"
+
+
+def _workflow_failure_message(prefix: str, exc: Exception) -> str:
+    error = _clean_error_text(exc)
+    friendly_messages = (
+        (
+            "Claude planning did not return parseable JSON",
+            "Planning failed: Claude did not return a structured plan.",
+        ),
+        (
+            "Codex plan review did not return parseable JSON",
+            "Plan review failed: Codex did not return a structured review.",
+        ),
+    )
+    for marker, message in friendly_messages:
+        if marker in error:
+            return message
+    return f"{prefix}: {error}"
+
+
 def _as_string_list(value: Any) -> list[str]:
     if isinstance(value, list):
         return [cleaned for item in value if (cleaned := _clean_agent_text(item))]
@@ -707,6 +736,145 @@ def _normal_plan_review(raw: dict[str, Any] | None) -> dict[str, Any]:
         "risks": _as_string_list(raw.get("risks")),
         "recommendations": _as_string_list(raw.get("recommendations")),
     }
+
+
+def _numbered_section(title: str, items: list[str]) -> list[str]:
+    if not items:
+        return []
+    lines = [title]
+    lines.extend(f"{index}. {item}" for index, item in enumerate(items, start=1))
+    return lines
+
+
+def _bulleted_section(title: str, items: list[str]) -> list[str]:
+    if not items:
+        return []
+    return [title, *(f"- {item}" for item in items)]
+
+
+def _format_plan_for_trace(plan: dict[str, Any]) -> str:
+    sections: list[str] = ["Summary", str(plan.get("summary") or "Plan ready.")]
+    for section in [
+        _numbered_section("Steps", _as_string_list(plan.get("steps"))),
+        _bulleted_section("Likely Files", _as_string_list(plan.get("files_likely_touched"))),
+        _bulleted_section("Assumptions", _as_string_list(plan.get("assumptions"))),
+        _bulleted_section("Risks", _as_string_list(plan.get("risks"))),
+        _numbered_section("Test Plan", _as_string_list(plan.get("test_plan"))),
+        _bulleted_section("Questions", _as_string_list(plan.get("questions_for_user"))),
+    ]:
+        if section:
+            sections.extend(["", *section])
+    return "\n".join(sections)
+
+
+def _format_plan_review_for_trace(review: dict[str, Any]) -> str:
+    sections: list[str] = [
+        f"Verdict: {review.get('verdict') or 'needs_user'}",
+        "",
+        "Summary",
+        str(review.get("summary") or "Plan reviewed."),
+    ]
+    for section in [
+        _bulleted_section("Risks", _as_string_list(review.get("risks"))),
+        _numbered_section("Recommendations", _as_string_list(review.get("recommendations"))),
+        _bulleted_section("Questions", _as_string_list(review.get("questions_for_user"))),
+    ]:
+        if section:
+            sections.extend(["", *section])
+    return "\n".join(sections)
+
+
+def _as_artifact_dict_list(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _artifact_item_text(item: Any) -> str:
+    if isinstance(item, dict):
+        title = _clean_agent_text(item.get("title") or item.get("summary") or item.get("type") or "Item")
+        detail = _clean_agent_text(
+            item.get("description") or item.get("rationale") or item.get("suggested_fix") or ""
+        )
+        return f"{title}: {detail}" if detail else title
+    return _clean_agent_text(item)
+
+
+def _artifact_item_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [text for item in value if (text := _artifact_item_text(item))]
+
+
+def _normal_implementation_artifact(raw: dict[str, Any] | None) -> dict[str, Any]:
+    raw = raw if isinstance(raw, dict) else {}
+    return {
+        "summary": _clean_agent_text(raw.get("summary") or "Implementation completed."),
+        "findings_addressed": _as_string_list(raw.get("findings_addressed")),
+        "findings_pushed_back": _as_artifact_dict_list(raw.get("findings_pushed_back")),
+        "files_changed": _as_string_list(raw.get("files_changed") or raw.get("files")),
+        "commands_run": _as_string_list(raw.get("commands_run")),
+        "checks_run": _as_string_list(raw.get("checks_run") or raw.get("checks")),
+    }
+
+
+def _format_implementation_for_trace(artifact: dict[str, Any]) -> str:
+    sections: list[str] = ["Summary", str(artifact.get("summary") or "Implementation completed.")]
+    for section in [
+        _bulleted_section("Findings Addressed", _as_string_list(artifact.get("findings_addressed"))),
+        _bulleted_section("Findings Pushed Back", _artifact_item_list(artifact.get("findings_pushed_back"))),
+        _bulleted_section("Files Changed", _as_string_list(artifact.get("files_changed"))),
+        _bulleted_section("Commands Run", _as_string_list(artifact.get("commands_run"))),
+        _bulleted_section("Checks Run", _as_string_list(artifact.get("checks_run"))),
+    ]:
+        if section:
+            sections.extend(["", *section])
+    return "\n".join(sections)
+
+
+def _format_implementation_review_for_trace(review: dict[str, Any]) -> str:
+    sections: list[str] = [
+        f"Verdict: {review.get('verdict') or 'needs_human'}",
+        "",
+        "Summary",
+        str(review.get("summary") or "Review complete."),
+    ]
+    for section in [
+        _bulleted_section("Findings", _artifact_item_list(review.get("findings"))),
+        _bulleted_section("Decisions", _artifact_item_list(review.get("decisions"))),
+    ]:
+        if section:
+            sections.extend(["", *section])
+    return "\n".join(sections)
+
+
+def _emit_trace_artifact(
+    db: Session,
+    work_item: WorkItem,
+    *,
+    node_id: str,
+    run_id: int,
+    artifact_type: str,
+    artifact: dict[str, Any],
+    chunk: str,
+    message: str,
+) -> None:
+    create_graph_event(
+        db,
+        work_item.id,
+        node_id,
+        GRAPH_NODES[node_id],
+        "output",
+        message,
+        agent_run_id=run_id,
+        payload_json={
+            "display": "artifact",
+            "artifact_type": artifact_type,
+            "artifact": artifact,
+            "chunk": chunk,
+            "streams": ["summary"],
+        },
+    )
 
 
 def _normalized_question_key(question: Any) -> str:
@@ -973,7 +1141,7 @@ def _complete_run(db: Session, run: AgentRun, output_json: dict[str, Any] | None
 
 def _fail_run(db: Session, run: AgentRun, error_text: str, output_json: dict[str, Any] | None = None) -> None:
     run.status = AgentRunStatus.FAILED
-    run.error_text = error_text
+    run.error_text = _clean_error_text(error_text)
     run.output_json = output_json
     run.completed_at = utcnow()
     db.commit()
@@ -1043,7 +1211,13 @@ def run_claude_plan(
             "output",
             plan["summary"],
             agent_run_id=run.id,
-            payload_json={"chunk": json.dumps(plan, indent=2), "streams": ["stdout"]},
+            payload_json={
+                "display": "artifact",
+                "artifact_type": "plan",
+                "artifact": plan,
+                "chunk": _format_plan_for_trace(plan),
+                "streams": ["summary"],
+            },
         )
         _complete_run(db, run, {"parsed": plan, "normalized": plan})
         create_graph_event(
@@ -1052,7 +1226,7 @@ def run_claude_plan(
             "claude_plan",
             GRAPH_NODES["claude_plan"],
             "success",
-            "Claude plan completed",
+            "Plan ready",
             severity=EventSeverity.SUCCESS,
             agent_run_id=run.id,
         )
@@ -1085,12 +1259,12 @@ def run_claude_plan(
                 work_item.id,
                 "claude_plan",
                 GRAPH_NODES["claude_plan"],
-                "output",
-                "ECC slash plan did not return JSON; retrying with embedded plan command instructions.",
+                "running",
+                "Retrying plan with embedded command instructions",
                 agent_run_id=run.id,
                 payload_json={
-                    "chunk": "ECC slash plan did not return JSON; retrying with embedded command instructions.\n",
-                    "streams": ["system"],
+                    "retry_reason": "ECC slash plan did not return parseable JSON",
+                    "attempt": attempt_name,
                 },
             )
         command = _claude_plan_command(attempt_prompt)
@@ -1106,6 +1280,8 @@ def run_claude_plan(
                     agent_run_id=run.id,
                     timeout=_agent_timeout(),
                     parse_claude_stream=_command_uses_claude_stream_json(command),
+                    emit_completion_event=False,
+                    emit_output_events=False,
                 ),
             )
         except WorkflowError as exc:
@@ -1148,6 +1324,26 @@ def run_claude_plan(
         _fail_run(db, run, "Claude planning returned a non-actionable plan", output_json)
         raise WorkflowError("Claude planning returned a non-actionable plan")
     _complete_run(db, run, output_json)
+    _emit_trace_artifact(
+        db,
+        work_item,
+        node_id="claude_plan",
+        run_id=run.id,
+        artifact_type="plan",
+        artifact=plan,
+        chunk=_format_plan_for_trace(plan),
+        message=plan["summary"],
+    )
+    create_graph_event(
+        db,
+        work_item.id,
+        "claude_plan",
+        GRAPH_NODES["claude_plan"],
+        "success",
+        "Plan ready",
+        severity=EventSeverity.SUCCESS,
+        agent_run_id=run.id,
+    )
     return plan
 
 
@@ -1181,9 +1377,15 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
             "codex_plan_review",
             GRAPH_NODES["codex_plan_review"],
             "output",
-            review["summary"],
+            f"Plan review: {review['verdict']}",
             agent_run_id=run.id,
-            payload_json={"chunk": json.dumps(review, indent=2), "streams": ["stdout"]},
+            payload_json={
+                "display": "artifact",
+                "artifact_type": "plan_review",
+                "artifact": review,
+                "chunk": _format_plan_review_for_trace(review),
+                "streams": ["summary"],
+            },
         )
         _complete_run(db, run, {"parsed": review, "normalized": review})
         create_graph_event(
@@ -1192,7 +1394,7 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
             "codex_plan_review",
             GRAPH_NODES["codex_plan_review"],
             "success",
-            "Codex plan review completed",
+            "Plan reviewed",
             severity=EventSeverity.SUCCESS,
             agent_run_id=run.id,
         )
@@ -1211,6 +1413,8 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
                 agent_run_id=run.id,
                 timeout=_agent_timeout(),
                 use_no_output_timeout=False,
+                emit_completion_event=False,
+                emit_output_events=False,
             ),
         )
     except WorkflowError as exc:
@@ -1231,6 +1435,26 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
     review = _normal_plan_review(output_json.get("parsed"))
     output_json["normalized"] = review
     _complete_run(db, run, output_json)
+    _emit_trace_artifact(
+        db,
+        work_item,
+        node_id="codex_plan_review",
+        run_id=run.id,
+        artifact_type="plan_review",
+        artifact=review,
+        chunk=_format_plan_review_for_trace(review),
+        message=f"Plan review: {review['verdict']}",
+    )
+    create_graph_event(
+        db,
+        work_item.id,
+        "codex_plan_review",
+        GRAPH_NODES["codex_plan_review"],
+        "success",
+        "Plan reviewed",
+        severity=EventSeverity.SUCCESS,
+        agent_run_id=run.id,
+    )
     return review
 
 
@@ -1362,12 +1586,13 @@ def run_claude(
                 node_label=node_label,
                 command=command,
                 cwd=work_item.worktree_path or ".",
-                agent_run_id=run.id,
-                timeout=_agent_timeout(),
-                parse_claude_stream=parse_claude_stream,
-                emit_completion_event=False,
-            ),
-        )
+                    agent_run_id=run.id,
+                    timeout=_agent_timeout(),
+                    parse_claude_stream=parse_claude_stream,
+                    emit_completion_event=False,
+                    emit_output_events=False,
+                ),
+            )
     except WorkflowError as exc:
         _fail_run(db, run, str(exc))
         create_event(
@@ -1431,6 +1656,17 @@ def run_claude(
 
     _complete_run(db, run, output_json)
     parsed = output_json.get("parsed") or {}
+    implementation_artifact = _normal_implementation_artifact(parsed if isinstance(parsed, dict) else None)
+    _emit_trace_artifact(
+        db,
+        work_item,
+        node_id=node_id,
+        run_id=run.id,
+        artifact_type="implementation",
+        artifact=implementation_artifact,
+        chunk=_format_implementation_for_trace(implementation_artifact),
+        message=implementation_artifact["summary"],
+    )
     for decision in parsed.get("decisions", []) if isinstance(parsed, dict) else []:
         if not isinstance(decision, dict) or not decision.get("summary"):
             continue
@@ -1777,6 +2013,8 @@ def run_codex_review(db: Session, work_item: WorkItem) -> dict[str, Any]:
                     agent_run_id=run.id,
                     timeout=_agent_timeout(),
                     use_no_output_timeout=False,
+                    emit_completion_event=False,
+                    emit_output_events=False,
                 ),
             )
         except WorkflowError as exc:
@@ -1814,6 +2052,16 @@ def run_codex_review(db: Session, work_item: WorkItem) -> dict[str, Any]:
     review = _normal_review(raw_review)
     output_json["normalized"] = review
     _complete_run(db, run, output_json)
+    _emit_trace_artifact(
+        db,
+        work_item,
+        node_id="agent_review",
+        run_id=run.id,
+        artifact_type="implementation_review",
+        artifact=review,
+        chunk=_format_implementation_review_for_trace(review),
+        message=f"Review: {review['verdict']}",
+    )
     db.execute(
         update(ReviewFinding)
         .where(ReviewFinding.work_item_id == work_item.id, ReviewFinding.status == FindingStatus.OPEN)
@@ -1827,6 +2075,17 @@ def run_codex_review(db: Session, work_item: WorkItem) -> dict[str, Any]:
             GRAPH_NODES["agent_review"],
             "success",
             "Codex fake review completed",
+            severity=EventSeverity.SUCCESS,
+            agent_run_id=run.id,
+        )
+    else:
+        create_graph_event(
+            db,
+            work_item.id,
+            "agent_review",
+            GRAPH_NODES["agent_review"],
+            "success",
+            "Review complete",
             severity=EventSeverity.SUCCESS,
             agent_run_id=run.id,
         )
@@ -2046,8 +2305,34 @@ def _latest_review_has_findings(review: dict[str, Any] | None) -> bool:
     return isinstance(review, dict) and any(isinstance(finding, dict) for finding in review.get("findings", []))
 
 
+def _finding_severity_value(finding: dict[str, Any]) -> str:
+    severity = finding.get("severity")
+    if severity is None:
+        return ""
+    if isinstance(severity, FindingSeverity):
+        severity = severity.value
+    return str(severity).lower()
+
+
+def _finding_needs_review_response(finding: dict[str, Any]) -> bool:
+    if bool(finding.get("blocking", False)):
+        return True
+    severity = _finding_severity_value(finding)
+    return not severity or severity in REVIEW_RESPONSE_SEVERITIES
+
+
+def _latest_review_has_response_worthy_findings(review: dict[str, Any] | None) -> bool:
+    if not isinstance(review, dict):
+        return False
+    return any(
+        _finding_needs_review_response(finding)
+        for finding in review.get("findings", [])
+        if isinstance(finding, dict)
+    )
+
+
 def _review_response_required(work_item: WorkItem, review: dict[str, Any] | None) -> bool:
-    if not _latest_review_has_findings(review) or work_item.review_round >= _post_development_revision_limit(work_item):
+    if not _latest_review_has_response_worthy_findings(review) or work_item.review_round >= _post_development_revision_limit(work_item):
         return False
     return work_item.review_round <= 0 or _latest_review_has_blocking_findings(review)
 
@@ -2126,9 +2411,9 @@ def _normal_cto_decision(raw: dict[str, Any] | None, fallback_action: str) -> di
     }
 
 
-def _fake_cto_decision(work_item: WorkItem, state: WorkflowState) -> dict[str, Any]:
+def _deterministic_route_decision(work_item: WorkItem, state: WorkflowState) -> dict[str, Any]:
     action = "block"
-    rationale = "Fake CTO selected the next workflow action."
+    rationale = "Deterministic router selected the next workflow action."
     if not state.get("worktree_ready") and not work_item.worktree_path:
         action = "prepare_worktree"
         rationale = "Prepare an isolated worktree before any agent work."
@@ -2206,7 +2491,8 @@ Non-negotiable guardrails that the backend also enforces:
 - Ask the user questions before implementation if required information is missing.
 - After development, collect changed files exactly once before agent review.
 - If `files_collected` is true and no implementation review exists, choose `review`, not `collect_files`.
-- If an implementation review has findings and the post-development revision cap is not reached, choose `review_response`, not `human_review`.
+- If an implementation review has blocking or medium/high/critical findings and the post-development revision cap is not reached, choose `review_response`, not `human_review`.
+- Low non-blocking findings are human-review advisories; do not spend another agent pass on them by default.
 - `review_response` is a focused Claude pass to evaluate feedback, follow existing code patterns, avoid over-engineering, and push back when reviewer feedback is not production-correct.
 - After each `review_response`, collect files and run another implementation review before deciding the next action.
 - Never run more than {POST_DEVELOPMENT_REVISION_LIMIT} post-development review response or adjustment rounds.
@@ -2240,23 +2526,16 @@ Implementation Review:
 
 
 def run_cto_decision(db: Session, work_item: WorkItem, state: WorkflowState) -> dict[str, Any]:
-    if _fake_agents_enabled():
-        decision = _fake_cto_decision(work_item, state)
-        run = _create_run(
-            db,
-            work_item.id,
-            AgentType.SYSTEM,
-            {"phase": "cto_decision", "state": _state_summary(state)},
-        )
+    if _fake_agents_enabled() or _supervisor_routing_mode() != "llm":
+        decision = _deterministic_route_decision(work_item, state)
         create_graph_event(
             db,
             work_item.id,
             "cto_decision",
             GRAPH_NODES["cto_decision"],
             "running",
-            "CTO supervisor is deciding the next action",
-            agent_run_id=run.id,
-            current_agent_status="Development · CTO deciding",
+            "Deterministic router is selecting the next action",
+            current_agent_status="Development · routing",
         )
         create_graph_event(
             db,
@@ -2264,20 +2543,17 @@ def run_cto_decision(db: Session, work_item: WorkItem, state: WorkflowState) -> 
             "cto_decision",
             GRAPH_NODES["cto_decision"],
             "output",
-            f"CTO selected `{decision['next_action']}`: {decision['rationale']}",
-            agent_run_id=run.id,
+            f"Router selected `{decision['next_action']}`: {decision['rationale']}",
             payload_json={"chunk": json.dumps(decision, indent=2), "streams": ["stdout"]},
         )
-        _complete_run(db, run, {"normalized": decision})
         create_graph_event(
             db,
             work_item.id,
             "cto_decision",
             GRAPH_NODES["cto_decision"],
             "success",
-            f"CTO selected `{decision['next_action']}`",
+            f"Router selected `{decision['next_action']}`",
             severity=EventSeverity.SUCCESS,
-            agent_run_id=run.id,
         )
         return decision
 
@@ -2351,7 +2627,7 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
 
         action = _normal_cto_action(state.get("action"))
         answered_question_keys = _answered_question_keys(db, work_item.id)
-        reason = "CTO action allowed."
+        reason = "Route action allowed."
         if int(state.get("step_count", 0)) > 40:
             action = "block"
             reason = "Guardrail stopped the workflow after too many supervisor steps."
@@ -2817,7 +3093,7 @@ def human_review_node(state: WorkflowState) -> WorkflowState:
             db,
             work_item.id,
             "moved_to_human_review",
-            "Moved to Human Review by CTO supervisor decision",
+            "Moved to Human Review by route decision",
             severity=EventSeverity.SUCCESS,
             current_agent_status="Review · waiting for human approval",
         )
@@ -2829,7 +3105,7 @@ def block_node(state: WorkflowState) -> WorkflowState:
         work_item = db.get(WorkItem, state["work_item_id"])
         if work_item is None:
             return {**state, "blocked": True, "block_reason": "Work item not found"}
-        reason = state.get("block_reason") or state.get("guardrail_reason") or "CTO supervisor blocked the workflow."
+        reason = state.get("block_reason") or state.get("guardrail_reason") or "Workflow router blocked the workflow."
         work_item.status = WorkItemStatus.BLOCKED
         work_item.current_agent_status = f"Development · blocked: {reason}"
         db.commit()
@@ -3041,6 +3317,7 @@ def execute_workflow(work_item_id: int) -> None:
             work_item = db.get(WorkItem, work_item_id)
             if work_item is None:
                 return
+            failure_message = _workflow_failure_message("Workflow failed", exc)
             work_item.status = WorkItemStatus.BLOCKED
             work_item.current_agent_status = "Blocked · workflow failed"
             db.commit()
@@ -3048,7 +3325,7 @@ def execute_workflow(work_item_id: int) -> None:
                 db,
                 work_item_id,
                 "failed",
-                f"Workflow failed: {exc}",
+                failure_message,
                 severity=EventSeverity.ERROR,
                 current_agent_status="Blocked · workflow failed",
             )
@@ -3081,6 +3358,7 @@ def resume_workflow_with_payload(work_item_id: int, resume_payload: dict[str, An
             work_item = db.get(WorkItem, work_item_id)
             if work_item is None:
                 return
+            failure_message = _workflow_failure_message("Workflow resume failed", exc)
             work_item.status = WorkItemStatus.BLOCKED
             work_item.current_agent_status = "Blocked · workflow resume failed"
             db.commit()
@@ -3088,7 +3366,7 @@ def resume_workflow_with_payload(work_item_id: int, resume_payload: dict[str, An
                 db,
                 work_item_id,
                 "failed",
-                f"Workflow resume failed: {exc}",
+                failure_message,
                 severity=EventSeverity.ERROR,
                 current_agent_status="Blocked · workflow resume failed",
             )
@@ -3129,6 +3407,7 @@ def continue_workflow(work_item_id: int) -> None:
             work_item = db.get(WorkItem, work_item_id)
             if work_item is None:
                 return
+            failure_message = _workflow_failure_message("Workflow resume failed", exc)
             work_item.status = WorkItemStatus.BLOCKED
             work_item.current_agent_status = "Blocked · workflow resume failed"
             db.commit()
@@ -3136,7 +3415,7 @@ def continue_workflow(work_item_id: int) -> None:
                 db,
                 work_item_id,
                 "failed",
-                f"Workflow resume failed: {exc}",
+                failure_message,
                 severity=EventSeverity.ERROR,
                 current_agent_status="Blocked · workflow resume failed",
             )

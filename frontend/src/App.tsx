@@ -65,7 +65,7 @@ const COLUMNS: Array<{ id: BoardColumnId; label: string; dot: string; empty: str
 const POST_DEVELOPMENT_REVISION_LIMIT = 2
 
 const EXECUTION_NODE_METADATA: Record<string, { label: string; description: string }> = {
-  cto_decision: { label: 'CTO Decision', description: 'Supervisor agent chooses the next action' },
+  cto_decision: { label: 'Route Decision', description: 'Workflow router chooses the next action' },
   guardrails: { label: 'Guardrails', description: 'Backend validates safety and workflow constraints' },
   prepare_worktree: { label: 'Prepare Worktree', description: 'Create isolated branch and checkout' },
   claude_plan: { label: 'Plan', description: 'Claude proposes approach, risks, files, and questions' },
@@ -93,10 +93,17 @@ interface ExecutionTraceStep {
   status: ExecutionNodeStatus
   message: string
   output: string[]
+  artifact: ExecutionArtifact | null
   routeNotes: string[]
   repeatCount: number
   startedAt: string | null
   completedAt: string | null
+}
+
+interface ExecutionArtifact {
+  type: string
+  data: Record<string, unknown>
+  text: string
 }
 
 type TaskTone = 'ready' | 'running' | 'review' | 'blocked' | 'success' | 'warning' | 'idle'
@@ -1237,7 +1244,7 @@ function TicketDetail({
   const runs = runsQuery.data ?? []
   const files = filesQuery.data ?? []
   const activeRun = runs.find((run) => run.status === 'running' || run.status === 'queued')
-  const trace = buildExecutionTrace(events)
+  const trace = buildExecutionTrace(events, runs)
   const transcript = buildTranscript(comments, decisions, events)
   const reviewRoundLimit = effectiveReviewRoundLimit(ticket)
 
@@ -1715,6 +1722,7 @@ const FRIENDLY_COMPLETION_MESSAGES: Record<string, string> = {
 
 const CONTROL_PLANE_NODES = new Set(['cto_decision', 'guardrails'])
 const COLLAPSIBLE_REPEAT_NODES = new Set(['collect_file_changes'])
+const ARTIFACT_ONLY_OUTPUT_NODES = new Set(['claude_plan', 'codex_plan_review'])
 
 function messageForNode(trace: ExecutionTraceStep[], nodeId: string) {
   const message = latestStepForNode(trace, nodeId)?.message ?? ''
@@ -1739,7 +1747,7 @@ function compactRouteMessage(message: string) {
   if (!match) return null
   const target = humanizeNodeId(match[1])
   const reason = match[2]?.trim()
-  if (!reason || reason === 'CTO action allowed.') return `Routed to ${target}`
+  if (!reason || reason === 'CTO action allowed.' || reason === 'Route action allowed.') return `Routed to ${target}`
   return `Routed to ${target} · ${reason}`
 }
 
@@ -1761,6 +1769,12 @@ function appendTraceOutput(step: ExecutionTraceStep, chunk: string | undefined) 
   if (!chunk) return
   const displayChunk = chunk.length > 3000 ? `${chunk.slice(0, 3000)}\n...[truncated]` : chunk
   step.output = [...step.output, displayChunk].slice(-4)
+}
+
+function shouldSkipRawOutput(payload: NonNullable<ReturnType<typeof graphPayload>>) {
+  if (payload.status !== 'output' || !ARTIFACT_ONLY_OUTPUT_NODES.has(payload.node_id)) return false
+  if (payload.artifact) return false
+  return true
 }
 
 function addRouteNotes(step: ExecutionTraceStep, routeNotes: string[]) {
@@ -1786,6 +1800,15 @@ function graphPayload(event: AgentEvent) {
     node_label: typeof payload.node_label === 'string' ? payload.node_label : undefined,
     status,
     chunk: typeof payload.chunk === 'string' ? payload.chunk : undefined,
+    display: typeof payload.display === 'string' ? payload.display : undefined,
+    streams: Array.isArray(payload.streams) ? payload.streams.filter((stream): stream is string => typeof stream === 'string') : [],
+    artifact: typeof payload.artifact_type === 'string' && payload.artifact && typeof payload.artifact === 'object'
+      ? {
+          type: payload.artifact_type,
+          data: payload.artifact as Record<string, unknown>,
+          text: typeof payload.chunk === 'string' ? payload.chunk : '',
+        }
+      : null,
   }
 }
 
@@ -1818,6 +1841,7 @@ function createTraceStep(
     status,
     message: event.message,
     output: [],
+    artifact: payload.artifact,
     routeNotes: [],
     repeatCount: 1,
     startedAt: status === 'running' ? event.created_at : null,
@@ -1833,7 +1857,7 @@ function latestOpenTraceStep(trace: ExecutionTraceStep[], nodeId: string, agentR
   return null
 }
 
-function buildExecutionTrace(events: AgentEvent[]): ExecutionTraceStep[] {
+function buildExecutionTrace(events: AgentEvent[], runs: AgentRun[] = []): ExecutionTraceStep[] {
   const trace: ExecutionTraceStep[] = []
   const activeSteps = new Map<string, ExecutionTraceStep>()
   const latestStepsByEpisode = new Map<string, ExecutionTraceStep>()
@@ -1849,6 +1873,8 @@ function buildExecutionTrace(events: AgentEvent[]): ExecutionTraceStep[] {
       if (routeNote) pendingRouteNotes = [...pendingRouteNotes, routeNote]
       continue
     }
+
+    if (shouldSkipRawOutput(payload)) continue
 
     const activeKey = traceStepKey(payload.node_id, event.agent_run_id)
 
@@ -1902,8 +1928,9 @@ function buildExecutionTrace(events: AgentEvent[]): ExecutionTraceStep[] {
       }
       addRouteNotes(step, pendingRouteNotes)
       pendingRouteNotes = []
+      if (payload.artifact) step.artifact = payload.artifact
       if (shouldPromoteOutputMessage(event.message, payload.chunk)) step.message = event.message
-      appendTraceOutput(step, payload.chunk)
+      if (!payload.artifact) appendTraceOutput(step, payload.chunk)
       if (!existingStep) {
         activeSteps.set(activeKey, step)
         latestStepsByEpisode.set(activeKey, step)
@@ -1934,13 +1961,52 @@ function buildExecutionTrace(events: AgentEvent[]): ExecutionTraceStep[] {
     step.status = payload.status
     step.message = event.message
     step.completedAt = event.created_at
-    appendTraceOutput(step, payload.chunk)
+    if (payload.artifact) step.artifact = payload.artifact
+    if (!payload.artifact) appendTraceOutput(step, payload.chunk)
     if (!existingStep && !trace.includes(step)) trace.push(step)
     latestStepsByEpisode.set(activeKey, step)
     activeSteps.delete(activeKey)
   }
 
-  return trace
+  return enrichTraceWithRunArtifacts(trace, runs)
+}
+
+function runById(runs: AgentRun[]) {
+  return new Map(runs.map((run) => [run.id, run]))
+}
+
+function artifactDataFromRun(run: AgentRun, step: ExecutionTraceStep): Record<string, unknown> | null {
+  const output = run.output_json
+  if (!output || typeof output !== 'object') return null
+  if (step.nodeId === 'agent_review') {
+    const review = output.normalized ?? output.parsed
+    return review && typeof review === 'object' && !Array.isArray(review) ? review as Record<string, unknown> : null
+  }
+  if (step.nodeId === 'claude_development' || step.nodeId === 'review_response') {
+    const implementation = output.parsed ?? output.normalized
+    return implementation && typeof implementation === 'object' && !Array.isArray(implementation) ? implementation as Record<string, unknown> : null
+  }
+  return null
+}
+
+function artifactTypeForStep(step: ExecutionTraceStep) {
+  if (step.nodeId === 'agent_review') return 'implementation_review'
+  if (step.nodeId === 'claude_development' || step.nodeId === 'review_response') return 'implementation'
+  return null
+}
+
+function enrichTraceWithRunArtifacts(trace: ExecutionTraceStep[], runs: AgentRun[]) {
+  if (runs.length === 0) return trace
+  const runsById = runById(runs)
+  return trace.map((step) => {
+    if (step.artifact || step.agentRunId == null) return step
+    const run = runsById.get(step.agentRunId)
+    if (!run) return step
+    const type = artifactTypeForStep(step)
+    const data = artifactDataFromRun(run, step)
+    if (!type || !data) return step
+    return { ...step, artifact: { type, data, text: JSON.stringify(data, null, 2) } }
+  })
 }
 
 function effectiveReviewRoundLimit(ticket: WorkItem) {
@@ -1965,6 +2031,183 @@ function executionTime(step: ExecutionTraceStep) {
 
 function executionStepLabel(step: ExecutionTraceStep) {
   return step.attemptNumber > 1 ? `${step.label} #${step.attemptNumber}` : step.label
+}
+
+function artifactStringList(value: unknown) {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : []
+}
+
+function artifactRecordList(value: unknown) {
+  return Array.isArray(value)
+    ? value.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+    : []
+}
+
+function artifactRecordText(item: Record<string, unknown>) {
+  const title = String(item.title || item.summary || item.type || 'Item')
+  const detail = String(item.description || item.rationale || item.suggested_fix || '')
+  return detail ? `${title}: ${detail}` : title
+}
+
+function artifactMixedList(value: unknown) {
+  if (!Array.isArray(value)) return []
+  return value
+    .map((item) => {
+      if (typeof item === 'string') return item
+      if (item && typeof item === 'object' && !Array.isArray(item)) return artifactRecordText(item as Record<string, unknown>)
+      return ''
+    })
+    .filter((item) => item.trim().length > 0)
+}
+
+function ArtifactSection({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <section className="ai-artifact__section">
+      <h5>{title}</h5>
+      {children}
+    </section>
+  )
+}
+
+function ArtifactList({ items, ordered = false }: { items: string[]; ordered?: boolean }) {
+  if (items.length === 0) return null
+  const ListTag = ordered ? 'ol' : 'ul'
+  return (
+    <ListTag className="ai-artifact__list">
+      {items.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}
+    </ListTag>
+  )
+}
+
+function ArtifactChips({ items }: { items: string[] }) {
+  if (items.length === 0) return null
+  return (
+    <div className="ai-artifact__chips">
+      {items.map((item) => <span key={item}>{item}</span>)}
+    </div>
+  )
+}
+
+function PlanArtifactView({ artifact }: { artifact: ExecutionArtifact }) {
+  const data = artifact.data
+  const steps = artifactStringList(data.steps)
+  const files = artifactStringList(data.files_likely_touched)
+  const assumptions = artifactStringList(data.assumptions)
+  const risks = artifactStringList(data.risks)
+  const tests = artifactStringList(data.test_plan)
+  const questions = artifactStringList(data.questions_for_user)
+  return (
+    <div className="ai-artifact ai-artifact--plan">
+      <div className="ai-artifact__header">
+        <div>
+          <span className="ai-artifact__eyebrow">Agent Artifact · Plan</span>
+          <h4>Execution Plan</h4>
+        </div>
+        <span className="ai-artifact__badge">structured</span>
+      </div>
+      <p className="ai-artifact__summary">{String(data.summary || 'Plan ready.')}</p>
+      {steps.length > 0 && <ArtifactSection title="Steps"><ArtifactList items={steps} ordered /></ArtifactSection>}
+      {files.length > 0 && <ArtifactSection title="Likely Files"><ArtifactChips items={files} /></ArtifactSection>}
+      {assumptions.length > 0 && <ArtifactSection title="Assumptions"><ArtifactList items={assumptions} /></ArtifactSection>}
+      {risks.length > 0 && <ArtifactSection title="Risks"><ArtifactList items={risks} /></ArtifactSection>}
+      {tests.length > 0 && <ArtifactSection title="Test Plan"><ArtifactList items={tests} ordered /></ArtifactSection>}
+      {questions.length > 0 && <ArtifactSection title="Questions"><ArtifactList items={questions} /></ArtifactSection>}
+    </div>
+  )
+}
+
+function PlanReviewArtifactView({ artifact }: { artifact: ExecutionArtifact }) {
+  const data = artifact.data
+  const risks = artifactStringList(data.risks)
+  const recommendations = artifactStringList(data.recommendations)
+  const questions = artifactStringList(data.questions_for_user)
+  const verdict = String(data.verdict || 'needs_user')
+  return (
+    <div className={`ai-artifact ai-artifact--review ai-artifact--verdict-${verdict}`}>
+      <div className="ai-artifact__header">
+        <div>
+          <span className="ai-artifact__eyebrow">Agent Artifact · Review</span>
+          <h4>Plan Review</h4>
+        </div>
+        <span className="ai-artifact__badge">{verdict}</span>
+      </div>
+      <p className="ai-artifact__summary">{String(data.summary || 'Plan reviewed.')}</p>
+      {risks.length > 0 && <ArtifactSection title="Risks"><ArtifactList items={risks} /></ArtifactSection>}
+      {recommendations.length > 0 && <ArtifactSection title="Recommendations"><ArtifactList items={recommendations} ordered /></ArtifactSection>}
+      {questions.length > 0 && <ArtifactSection title="Questions"><ArtifactList items={questions} /></ArtifactSection>}
+    </div>
+  )
+}
+
+function ImplementationArtifactView({ artifact }: { artifact: ExecutionArtifact }) {
+  const data = artifact.data
+  const addressed = artifactStringList(data.findings_addressed)
+  const pushedBack = artifactMixedList(data.findings_pushed_back)
+  const files = artifactStringList(data.files_changed ?? data.files)
+  const commands = artifactStringList(data.commands_run)
+  const checks = artifactStringList(data.checks_run ?? data.checks)
+  return (
+    <div className="ai-artifact ai-artifact--implementation">
+      <div className="ai-artifact__header">
+        <div>
+          <span className="ai-artifact__eyebrow">Agent Artifact · Implementation</span>
+          <h4>Implementation Summary</h4>
+        </div>
+        <span className="ai-artifact__badge">completed</span>
+      </div>
+      <p className="ai-artifact__summary">{String(data.summary || 'Implementation completed.')}</p>
+      {addressed.length > 0 && <ArtifactSection title="Findings Addressed"><ArtifactList items={addressed} /></ArtifactSection>}
+      {pushedBack.length > 0 && <ArtifactSection title="Findings Pushed Back"><ArtifactList items={pushedBack} /></ArtifactSection>}
+      {files.length > 0 && <ArtifactSection title="Files Changed"><ArtifactChips items={files} /></ArtifactSection>}
+      {commands.length > 0 && <ArtifactSection title="Commands Run"><ArtifactList items={commands} /></ArtifactSection>}
+      {checks.length > 0 && <ArtifactSection title="Checks Run"><ArtifactList items={checks} /></ArtifactSection>}
+    </div>
+  )
+}
+
+function ImplementationReviewArtifactView({ artifact }: { artifact: ExecutionArtifact }) {
+  const data = artifact.data
+  const verdict = String(data.verdict || 'needs_human')
+  const findings = artifactRecordList(data.findings)
+  const decisions = artifactMixedList(data.decisions)
+  return (
+    <div className={`ai-artifact ai-artifact--implementation-review ai-artifact--verdict-${verdict}`}>
+      <div className="ai-artifact__header">
+        <div>
+          <span className="ai-artifact__eyebrow">Agent Artifact · Implementation Review</span>
+          <h4>Codex Review</h4>
+        </div>
+        <span className="ai-artifact__badge">{verdict}</span>
+      </div>
+      <p className="ai-artifact__summary">{String(data.summary || 'Review complete.')}</p>
+      {findings.length > 0 && (
+        <ArtifactSection title="Findings">
+          <div className="ai-artifact__findings">
+            {findings.map((finding, index) => (
+              <div className="ai-artifact__finding" key={`${finding.title || finding.summary || 'finding'}-${index}`}>
+                <strong>{String(finding.title || 'Review finding')}</strong>
+                <span>{String(finding.severity || 'medium')}{finding.blocking ? ' · blocking' : ''}</span>
+                <p>{String(finding.description || finding.suggested_fix || 'No description provided.')}</p>
+              </div>
+            ))}
+          </div>
+        </ArtifactSection>
+      )}
+      {decisions.length > 0 && <ArtifactSection title="Decisions"><ArtifactList items={decisions} /></ArtifactSection>}
+    </div>
+  )
+}
+
+function ExecutionArtifactView({ artifact }: { artifact: ExecutionArtifact }) {
+  if (artifact.type === 'plan') return <PlanArtifactView artifact={artifact} />
+  if (artifact.type === 'plan_review') return <PlanReviewArtifactView artifact={artifact} />
+  if (artifact.type === 'implementation') return <ImplementationArtifactView artifact={artifact} />
+  if (artifact.type === 'implementation_review') return <ImplementationReviewArtifactView artifact={artifact} />
+  return <pre className="ai-artifact__fallback">{artifact.text || JSON.stringify(artifact.data, null, 2)}</pre>
+}
+
+function outputLabelForStep(step: ExecutionTraceStep) {
+  return ARTIFACT_ONLY_OUTPUT_NODES.has(step.nodeId) ? 'Debug output' : 'Output'
 }
 
 function AgentExecutionTrace({ trace }: { trace: ExecutionTraceStep[] }) {
@@ -1994,9 +2237,10 @@ function AgentExecutionTrace({ trace }: { trace: ExecutionTraceStep[] }) {
             )}
             <div className="execution-node__message">{step.message}</div>
             {step.repeatCount > 1 && <div className="execution-repeat">Repeated {step.repeatCount} times</div>}
+            {step.artifact && <ExecutionArtifactView artifact={step.artifact} />}
             {step.output.length > 0 && (
               <details className="execution-output">
-                <summary>{step.status === 'running' ? 'Live output' : 'Output'}</summary>
+                <summary>{step.status === 'running' ? 'Live output' : outputLabelForStep(step)}</summary>
                 <pre>{step.output.join('')}</pre>
               </details>
             )}

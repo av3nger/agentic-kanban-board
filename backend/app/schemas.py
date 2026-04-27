@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.models import (
     AgentRunStatus,
@@ -16,6 +16,11 @@ from app.models import (
     FindingSeverity,
     FindingStatus,
     WorkItemStatus,
+)
+from app.sanitization import (
+    clean_optional_visible_text,
+    clean_visible_text,
+    sanitize_visible_payload,
 )
 
 
@@ -79,6 +84,16 @@ class PendingHumanInputRead(BaseModel):
     payload_json: dict[str, Any] | None = None
     created_at: datetime
 
+    @field_validator("questions")
+    @classmethod
+    def sanitize_questions(cls, value: list[str]) -> list[str]:
+        return [clean_visible_text(question) for question in value]
+
+    @field_validator("payload_json")
+    @classmethod
+    def sanitize_payload_json(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return sanitize_visible_payload(value) if value is not None else None
+
 
 class BlockingFindingPreviewRead(ORMModel):
     id: int
@@ -133,6 +148,20 @@ class WorkItemRead(WorkItemBase, ORMModel):
     can_resume_workflow: bool = False
     pending_human_input: PendingHumanInputRead | None = None
 
+    @field_validator("current_agent_status", "latest_event_summary")
+    @classmethod
+    def sanitize_visible_status(cls, value: str | None) -> str | None:
+        return clean_optional_visible_text(value)
+
+
+class WorkflowMetricsRead(BaseModel):
+    work_item_id: int
+    agent_run_count: int
+    agent_runtime_seconds: float
+    agent_runtime_seconds_by_type: dict[str, float] = Field(default_factory=dict)
+    event_count: int
+    raw_output_event_count: int
+
 
 class CommentCreate(BaseModel):
     author_type: CommentAuthorType = CommentAuthorType.HUMAN
@@ -158,6 +187,16 @@ class AgentEventRead(ORMModel):
     payload_json: dict[str, Any] | None
     created_at: datetime
 
+    @field_validator("message")
+    @classmethod
+    def sanitize_message(cls, value: str) -> str:
+        return clean_visible_text(value)
+
+    @field_validator("payload_json")
+    @classmethod
+    def sanitize_payload_json(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return sanitize_visible_payload(value) if value is not None else None
+
 
 class AgentRunRead(ORMModel):
     id: int
@@ -171,6 +210,11 @@ class AgentRunRead(ORMModel):
     started_at: datetime | None
     completed_at: datetime | None
     created_at: datetime
+
+    @field_validator("error_text")
+    @classmethod
+    def sanitize_error_text(cls, value: str | None) -> str | None:
+        return clean_optional_visible_text(value)
     updated_at: datetime
 
 

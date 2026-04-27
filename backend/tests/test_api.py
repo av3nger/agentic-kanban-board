@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -47,6 +49,7 @@ from app.workflow import (
     _detect_permission_blocked_output,
     _git_diff_for_review,
     _questions_for_human_input,
+    execute_workflow,
     guardrails_node,
     plan_node,
     plan_review_node,
@@ -54,6 +57,7 @@ from app.workflow import (
     run_claude_plan,
     run_codex_plan_review,
     run_codex_review,
+    run_cto_decision,
 )
 
 
@@ -183,6 +187,45 @@ def test_claude_stream_json_can_be_disabled_per_phase(monkeypatch) -> None:
     assert command[-1] == "prompt"
 
 
+def test_supervisor_routing_is_deterministic_by_default(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("AGENTIC_FAKE_AGENTS", raising=False)
+    monkeypatch.delenv("SUPERVISOR_ROUTING_MODE", raising=False)
+
+    def fail_if_cli_called(*args, **kwargs) -> StreamedProcessResult:
+        raise AssertionError("Default supervisor routing should not call an LLM CLI")
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fail_if_cli_called)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Route without LLM")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: route safely."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        decision = run_cto_decision(
+            db,
+            item,
+            {
+                "work_item_id": item.id,
+                "step_count": 1,
+                "worktree_ready": True,
+                "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+                "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+            },
+        )
+
+        route_run_count = db.query(AgentRun).filter(AgentRun.work_item_id == item.id).count()
+
+    assert decision["next_action"] == "develop"
+    assert route_run_count == 0
+
+
 def test_streamed_process_completion_messages_hide_success_exit_code() -> None:
     assert _completion_message("claude_plan", "Plan", 0) == "Plan ready"
     assert _completion_message("codex_plan_review", "Plan Review", 0) == "Plan reviewed"
@@ -230,6 +273,72 @@ def test_successful_streamed_claude_run_ignores_stale_stdout_permission_text(
         )
 
         assert run.status == AgentRunStatus.COMPLETED
+
+
+def test_claude_development_emits_structured_trace_artifact(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    captured_requests: list[AgentRunRequest] = []
+    implementation_payload = {
+        "summary": "Bulk full-remove skips failed images and keeps processing.",
+        "findings_addressed": ["Bulk path now marks skip meta instead of aborting"],
+        "findings_pushed_back": [
+            {
+                "title": "Sticky skip masks transient failures",
+                "rationale": "Accepted product trade-off for bulk progress.",
+            }
+        ],
+        "files_changed": ["app/class-media.php", "app/modules/class-full-offload.php"],
+        "commands_run": ["git status"],
+        "checks_run": ["php -l app/class-media.php"],
+    }
+
+    def fake_run_agent_command(*args, **kwargs) -> StreamedProcessResult:
+        request = args[2]
+        captured_requests.append(request)
+        return StreamedProcessResult(
+            returncode=0,
+            stdout='{"type":"system","subtype":"hook_response","hook_event":"PostToolUse"}\n',
+            stderr="",
+            structured_output=json.dumps(implementation_payload),
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Readable implementation")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: implement visibly."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        run_claude(
+            db,
+            item,
+            {"summary": "plan", "steps": ["Implement"], "questions_for_user": []},
+            {"verdict": "ok", "summary": "Plan is actionable"},
+        )
+        events = (
+            db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
+            .all()
+        )
+
+    artifact_events = [
+        event for event in events if (event.payload_json or {}).get("artifact_type") == "implementation"
+    ]
+    output_text = "".join(str((event.payload_json or {}).get("chunk", "")) for event in events)
+    assert captured_requests[0].emit_output_events is False
+    assert len(artifact_events) == 1
+    payload = artifact_events[0].payload_json or {}
+    assert payload["display"] == "artifact"
+    assert payload["artifact"]["summary"] == implementation_payload["summary"]
+    assert "Bulk path now marks skip meta" in payload["chunk"]
+    assert "Sticky skip masks transient failures" in payload["chunk"]
+    assert "hook_response" not in output_text
 
 
 def test_streamed_permission_request_does_not_emit_development_success(
@@ -425,11 +534,18 @@ for event in events:
             .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
             .all()
         ]
+        chunks = [
+            str((event.payload_json or {}).get("chunk", ""))
+            for event in db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
+            .all()
+        ]
 
     assert 'Claude completed: {"summary":"done"}' in messages
     assert all("hook event" not in message for message in messages)
     assert all("received tool result" not in message for message in messages)
     assert all("Claude used" not in message for message in messages)
+    assert "hook_response" not in "".join(chunks)
 
 
 def init_git_repo(path: Path) -> None:
@@ -715,6 +831,100 @@ def test_resume_workflow_queues_checkpoint_continuation(
     assert calls == [ticket["id"]]
 
 
+def test_execute_workflow_sanitizes_planning_failure_summary(client: TestClient, monkeypatch) -> None:
+    def fake_stream_workflow(work_item_id: int, workflow_input: object) -> None:
+        raise WorkflowError(
+            "Claude planning did not return parseable JSON\n"
+            "<system-reminder>internal control-plane text</system-reminder>\n"
+            "raw stdout should stay out of the ticket summary"
+        )
+
+    monkeypatch.setattr("app.workflow._stream_workflow", fake_stream_workflow)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: fail cleanly"})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    execute_workflow(ticket["id"])
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        failure_event = (
+            db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "failed")
+            .one()
+        )
+
+        assert item.status == WorkItemStatus.BLOCKED
+        assert item.latest_event_summary == "Planning failed: Claude did not return a structured plan."
+        assert failure_event.message == item.latest_event_summary
+        visible_text = " ".join(
+            [item.latest_event_summary or "", item.current_agent_status or "", failure_event.message]
+        )
+        assert "system-reminder" not in visible_text
+        assert "internal control-plane text" not in visible_text
+        assert "raw stdout" not in visible_text
+
+
+def test_work_item_read_sanitizes_persisted_internal_reminders(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    leaked_summary = (
+        "Planning failed: Claude did not return a structured plan."
+        "<system-reminder>internal plan-mode text</system-reminder>"
+    )
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.status = WorkItemStatus.BLOCKED
+        item.latest_event_summary = leaked_summary
+        item.current_agent_status = f"Development · blocked: {leaked_summary}"
+        db.commit()
+
+    response = client.get(f"/work-items/{ticket['id']}")
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    visible_text = f"{payload['latest_event_summary']} {payload['current_agent_status']}"
+    assert payload["latest_event_summary"] == "Planning failed: Claude did not return a structured plan."
+    assert "system-reminder" not in visible_text
+    assert "internal plan-mode text" not in visible_text
+
+
+def test_event_reads_sanitize_persisted_internal_reminders(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+
+    with SessionLocal() as db:
+        db.add(
+            AgentEvent(
+                work_item_id=ticket["id"],
+                event_type="graph_node_output",
+                severity=EventSeverity.ERROR,
+                message="Planning failed.<system-reminder>hidden event text</system-reminder>",
+                payload_json={
+                    "node_id": "claude_plan",
+                    "status": "output",
+                    "chunk": "visible chunk<system-reminder>hidden chunk text</system-reminder>",
+                },
+            )
+        )
+        db.commit()
+
+    response = client.get(f"/work-items/{ticket['id']}/events?include_debug=true")
+
+    assert response.status_code == 200, response.text
+    assert "system-reminder" not in response.text
+    assert "hidden event text" not in response.text
+    assert "hidden chunk text" not in response.text
+    payload = response.json()
+    leaked_event = next(event for event in payload if event["event_type"] == "graph_node_output")
+    assert leaked_event["message"] == "Planning failed."
+    assert leaked_event["payload_json"]["chunk"] == "visible chunk"
+
+
 def test_startup_recovery_marks_stale_runs_resumable(client: TestClient) -> None:
     project = create_project(client)
     ticket = create_ticket(client, project["id"])
@@ -868,6 +1078,65 @@ def test_event_list_hides_low_level_claude_spam_by_default(client: TestClient) -
     assert "Claude hook event: hook_started" in [event["message"] for event in debug_events]
 
 
+def test_event_list_hides_raw_agent_output_chunks_by_default(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+    with SessionLocal() as db:
+        db.add_all(
+            [
+                AgentEvent(
+                    work_item_id=ticket["id"],
+                    event_type="graph_node_output",
+                    severity=EventSeverity.INFO,
+                    message='{"type":"system","subtype":"hook_response","hook_event":"PostToolUse"}',
+                    payload_json={
+                        "node_id": "claude_development",
+                        "status": "output",
+                        "chunk": '{"type":"system","subtype":"hook_response","hook_event":"PostToolUse"}\n',
+                        "streams": ["stdout"],
+                    },
+                ),
+                AgentEvent(
+                    work_item_id=ticket["id"],
+                    event_type="graph_node_output",
+                    severity=EventSeverity.INFO,
+                    message="exec /bin/zsh -lc sed -n '1,20p' app/class-media.php",
+                    payload_json={
+                        "node_id": "agent_review",
+                        "status": "output",
+                        "chunk": "exec /bin/zsh -lc sed -n '1,20p' app/class-media.php\nraw snippet",
+                        "streams": ["stdout"],
+                    },
+                ),
+                AgentEvent(
+                    work_item_id=ticket["id"],
+                    event_type="graph_node_output",
+                    severity=EventSeverity.INFO,
+                    message="Claude completed implementation summary",
+                    payload_json={
+                        "node_id": "claude_development",
+                        "status": "output",
+                        "result": '{"summary":"done"}',
+                        "streams": ["stdout"],
+                    },
+                ),
+            ]
+        )
+        db.commit()
+
+    default_response = client.get(f"/work-items/{ticket['id']}/events")
+    debug_response = client.get(f"/work-items/{ticket['id']}/events?include_debug=true")
+
+    assert default_response.status_code == 200, default_response.text
+    assert debug_response.status_code == 200, debug_response.text
+    assert "hook_response" not in default_response.text
+    assert "/bin/zsh" not in default_response.text
+    assert "raw snippet" not in default_response.text
+    assert "Claude completed implementation summary" in default_response.text
+    assert "hook_response" in debug_response.text
+    assert "/bin/zsh" in debug_response.text
+
+
 def test_project_event_stream_hides_low_level_claude_spam_by_default(client: TestClient) -> None:
     project = create_project(client)
     ticket = create_ticket(client, project["id"])
@@ -915,6 +1184,59 @@ def test_project_event_stream_replays_events_after_last_event_id(client: TestCli
     payload = response.text
     assert "event: agent_event" in payload
     assert "Ticket created" in payload
+
+
+def test_workflow_metrics_summarize_runs_and_events(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        started_at = item.created_at
+        db.add_all(
+            [
+                AgentRun(
+                    work_item_id=item.id,
+                    agent_type=AgentType.CLAUDE,
+                    status=AgentRunStatus.COMPLETED,
+                    started_at=started_at,
+                    completed_at=started_at + timedelta(seconds=3),
+                ),
+                AgentRun(
+                    work_item_id=item.id,
+                    agent_type=AgentType.CODEX,
+                    status=AgentRunStatus.COMPLETED,
+                    started_at=started_at + timedelta(seconds=4),
+                    completed_at=started_at + timedelta(seconds=9),
+                ),
+                AgentEvent(
+                    work_item_id=item.id,
+                    event_type="graph_node_output",
+                    severity=EventSeverity.INFO,
+                    message="raw output",
+                    payload_json={"node_id": "agent_review", "status": "output"},
+                ),
+                AgentEvent(
+                    work_item_id=item.id,
+                    event_type="agent_review_started",
+                    severity=EventSeverity.INFO,
+                    message="Review started",
+                ),
+            ]
+        )
+        db.commit()
+
+    response = client.get(f"/work-items/{ticket['id']}/workflow-metrics")
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["work_item_id"] == ticket["id"]
+    assert payload["agent_run_count"] == 2
+    assert payload["agent_runtime_seconds"] == 8
+    assert payload["agent_runtime_seconds_by_type"] == {"claude": 3, "codex": 5, "system": 0}
+    assert payload["event_count"] == 3
+    assert payload["raw_output_event_count"] == 1
 
 
 def test_human_approval_is_required_for_done(client: TestClient) -> None:
@@ -1042,6 +1364,167 @@ def test_claude_plan_with_no_steps_or_questions_fails(
 
         run = db.query(AgentRun).filter(AgentRun.work_item_id == item.id).one()
         assert run.status == AgentRunStatus.FAILED
+
+
+def test_claude_plan_emits_structured_trace_artifact(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    plan_payload = {
+        "summary": "Fix bulk full-remove so one bad image does not stop the batch.",
+        "steps": ["Mark failed image skipped", "Continue with the next attachment"],
+        "files_likely_touched": ["app/class-media.php", "app/modules/class-full-offload.php"],
+        "risks": ["Skipping transient API failures could hide recoverable errors"],
+        "test_plan": ["Run PHP lint", "Manually verify bulk full-remove"],
+        "questions_for_user": [],
+    }
+
+    def fake_run_agent_command(*args, **kwargs) -> StreamedProcessResult:
+        request = args[2]
+        assert request.emit_output_events is False
+        return StreamedProcessResult(
+            returncode=0,
+            stdout='{"type":"system","subtype":"hook_started"}\n',
+            stderr="",
+            structured_output=json.dumps(plan_payload),
+        )
+
+    monkeypatch.setenv("USE_ECC_PLAN_COMMAND", "0")
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Readable plan")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan visibly."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        plan = run_claude_plan(db, item)
+        events = (
+            db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
+            .all()
+        )
+
+    artifact_events = [event for event in events if (event.payload_json or {}).get("artifact_type") == "plan"]
+    assert plan["summary"] == plan_payload["summary"]
+    assert len(artifact_events) == 1
+    payload = artifact_events[0].payload_json or {}
+    assert payload["display"] == "artifact"
+    assert payload["artifact"]["summary"] == plan_payload["summary"]
+    assert "Summary" in payload["chunk"]
+    assert "app/class-media.php" in payload["chunk"]
+    assert "hook_started" not in "".join(str((event.payload_json or {}).get("chunk", "")) for event in events)
+
+
+def test_claude_plan_retry_does_not_emit_system_reminder_output(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    attempts = 0
+    plan_payload = {
+        "summary": "Readable fallback plan.",
+        "steps": ["Implement the fix"],
+        "questions_for_user": [],
+    }
+
+    def fake_run_agent_command(*args, **kwargs) -> StreamedProcessResult:
+        nonlocal attempts
+        request = args[2]
+        assert request.emit_output_events is False
+        attempts += 1
+        if attempts == 1:
+            return StreamedProcessResult(
+                returncode=0,
+                stdout="No JSON emitted.<system-reminder>Plan mode active</system-reminder>",
+                stderr="",
+            )
+        return StreamedProcessResult(returncode=0, stdout=json.dumps(plan_payload), stderr="")
+
+    monkeypatch.setenv("USE_ECC_PLAN_COMMAND", "1")
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Fallback without reminder")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: plan visibly."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        run_claude_plan(db, item)
+        output_events = (
+            db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
+            .all()
+        )
+        started_events = (
+            db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_started")
+            .all()
+        )
+
+    output_text = "".join(str((event.payload_json or {}).get("chunk", "")) for event in output_events)
+    assert attempts == 2
+    assert "system-reminder" not in output_text
+    assert "ECC slash plan did not return JSON" not in output_text
+    assert any("Retrying plan" in event.message for event in started_events)
+
+
+def test_codex_plan_review_emits_structured_trace_artifact(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    review_payload = {
+        "verdict": "revise",
+        "summary": "The plan misses the bulk-loop invariant.",
+        "risks": ["The same failed attachment may be selected repeatedly"],
+        "recommendations": ["Persist a full-remove skip marker", "Exclude skipped items from the query"],
+        "questions_for_user": [],
+    }
+
+    def fake_run_agent_command(*args, **kwargs) -> StreamedProcessResult:
+        request = args[2]
+        assert request.emit_output_events is False
+        return StreamedProcessResult(
+            returncode=0,
+            stdout=f"exec raw snippet\n{json.dumps(review_payload)}\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Readable plan review")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review visibly."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        db.commit()
+
+        review = run_codex_plan_review(
+            db,
+            item,
+            {"summary": "Plan", "steps": ["Implement"], "questions_for_user": []},
+        )
+        events = (
+            db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
+            .all()
+        )
+
+    artifact_events = [event for event in events if (event.payload_json or {}).get("artifact_type") == "plan_review"]
+    assert review["verdict"] == "revise"
+    assert len(artifact_events) == 1
+    payload = artifact_events[0].payload_json or {}
+    assert payload["artifact"]["verdict"] == "revise"
+    assert "Verdict: revise" in payload["chunk"]
+    assert "Persist a full-remove skip marker" in payload["chunk"]
+    assert "exec raw snippet" not in "".join(str((event.payload_json or {}).get("chunk", "")) for event in events)
 
 
 def test_guardrails_route_empty_plan_back_to_planning(client: TestClient, tmp_path: Path) -> None:
@@ -1369,6 +1852,48 @@ def test_guardrails_route_human_review_without_agent_review_to_review(
     assert "agent review" in routed["guardrail_reason"]
 
 
+def test_guardrails_route_low_nonblocking_findings_to_human_review(
+    client: TestClient, tmp_path: Path
+) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"], title="Advisory review")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review efficiently."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(tmp_path)
+        item.review_round = 0
+        db.commit()
+
+    state = {
+        "work_item_id": ticket["id"],
+        "step_count": 1,
+        "action": "human_review",
+        "worktree_ready": True,
+        "plan": {"summary": "plan", "steps": ["Implement the fix"], "questions_for_user": []},
+        "plan_review": {"verdict": "ok", "summary": "Plan is actionable"},
+        "developed": True,
+        "files_collected": True,
+        "review": {
+            "verdict": "pass",
+            "summary": "Review found only advisory feedback.",
+            "findings": [
+                {
+                    "title": "No automated coverage for edge path",
+                    "description": "Coverage would be useful, but this should not spend another agent pass.",
+                    "severity": "low",
+                    "blocking": False,
+                }
+            ],
+        },
+    }
+
+    routed = run_guardrails_for_test(state)
+
+    assert routed["guarded_action"] == "human_review"
+
+
 def test_guardrails_route_first_review_findings_to_review_response(
     client: TestClient, tmp_path: Path
 ) -> None:
@@ -1640,6 +2165,79 @@ def test_codex_review_supersedes_prior_open_findings(
     assert review["verdict"] == "pass"
     assert old_finding.status == FindingStatus.RESOLVED
     assert [finding.title for finding in new_findings] == ["Manual verification remains"]
+
+
+def test_codex_review_emits_structured_trace_artifact(
+    client: TestClient, tmp_path: Path, monkeypatch
+) -> None:
+    repo_path = tmp_path / "repo"
+    init_git_repo(repo_path)
+    review_payload = {
+        "verdict": "pass",
+        "summary": "Implementation satisfies the brief.",
+        "findings": [
+            {
+                "title": "Missing focused coverage for the bulk skip path",
+                "description": "Coverage would reduce regression risk.",
+                "severity": "low",
+                "blocking": False,
+                "file_path": "tests/test-full-offload.php",
+                "line_number": 48,
+                "suggested_fix": "Add a focused bulk delete failure test.",
+            }
+        ],
+        "decisions": [
+            {
+                "type": "assumption",
+                "summary": "No blocking findings remain.",
+                "rationale": None,
+                "blocking": False,
+            }
+        ],
+    }
+    captured_requests: list[AgentRunRequest] = []
+
+    def fake_run_agent_command(*args) -> StreamedProcessResult:
+        request = args[2]
+        captured_requests.append(request)
+        return StreamedProcessResult(
+            returncode=0,
+            stdout=f"raw command snippet\n{json.dumps(review_payload)}\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr("app.workflow._run_agent_command", fake_run_agent_command)
+    project = create_project(client, repo_path=str(repo_path), base_branch="main")
+    ticket = create_ticket(client, project["id"], title="Readable implementation review")
+    client.patch(f"/work-items/{ticket['id']}", json={"execution_brief": "Goal: review visibly."})
+    client.post(f"/work-items/{ticket['id']}/approve-brief")
+
+    with SessionLocal() as db:
+        item = db.get(WorkItem, ticket["id"])
+        assert item is not None
+        item.worktree_path = str(repo_path)
+        db.commit()
+
+        review = run_codex_review(db, item)
+        events = (
+            db.query(AgentEvent)
+            .filter(AgentEvent.work_item_id == item.id, AgentEvent.event_type == "graph_node_output")
+            .all()
+        )
+
+    artifact_events = [
+        event for event in events if (event.payload_json or {}).get("artifact_type") == "implementation_review"
+    ]
+    output_text = "".join(str((event.payload_json or {}).get("chunk", "")) for event in events)
+    assert captured_requests[0].emit_output_events is False
+    assert review["verdict"] == "pass"
+    assert len(artifact_events) == 1
+    payload = artifact_events[0].payload_json or {}
+    assert payload["display"] == "artifact"
+    assert payload["artifact"]["summary"] == review_payload["summary"]
+    assert "Missing focused coverage" in payload["chunk"]
+    assert "No blocking findings remain" in payload["chunk"]
+    assert "raw command snippet" not in output_text
 
 
 def test_codex_plan_review_disables_silence_watchdog(
