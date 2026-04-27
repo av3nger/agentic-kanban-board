@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import re
 import signal
 import subprocess
 import time
@@ -43,6 +42,8 @@ from app.schemas import (
     WorkflowMetricsRead,
     WorkItemRead,
 )
+from app.text_utils import as_string_list as _as_string_list
+from app.text_utils import slugify as _reset_slugify
 
 
 def get_project_or_404(db: Session, project_id: int) -> Project:
@@ -179,12 +180,6 @@ def workflow_metrics_for_work_item(db: Session, work_item: WorkItem) -> Workflow
             ),
         ),
     )
-
-
-def _as_string_list(value: Any) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [str(item).strip() for item in value if str(item).strip()]
 
 
 def pending_human_input_for_work_item(
@@ -681,11 +676,6 @@ def _safe_reset_worktree_path(project: Project, worktree_path: str) -> Path:
 
 def _safe_agent_branch_name(work_item: WorkItem, branch_name: str) -> bool:
     return branch_name.startswith(f"agent/{work_item.id}-")
-
-
-def _reset_slugify(value: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
-    return slug[:48] or "ticket"
 
 
 def _default_agent_branch_name(work_item: WorkItem) -> str:

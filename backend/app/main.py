@@ -579,10 +579,11 @@ def list_events(
 async def stream_events(
     work_item_id: int,
     request: Request,
+    once: bool = False,
     include_debug: bool = False,
 ) -> StreamingResponse:
     async def event_generator():
-        last_id = 0
+        last_id = _last_event_id_from_request(request) or 0
         with SessionLocal() as db:
             if db.get(WorkItem, work_item_id) is None:
                 yield "event: error\ndata: {\"detail\":\"Work item not found\"}\n\n"
@@ -599,6 +600,8 @@ async def stream_events(
                         continue
                     data = AgentEventRead.model_validate(event).model_dump_json()
                     yield f"id: {event.id}\nevent: agent_event\ndata: {data}\n\n"
+                if once:
+                    return
                 await asyncio.sleep(1)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")

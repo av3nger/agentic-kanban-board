@@ -49,6 +49,7 @@ from app.models import (
     WorkItemStatus,
     utcnow,
 )
+from app.sanitization import clean_visible_text
 from app.services import (
     create_comment,
     create_decision,
@@ -57,6 +58,9 @@ from app.services import (
     get_effective_worktree_root,
     validate_ready_for_implementation,
 )
+from app.text_utils import as_string_list
+from app.text_utils import slugify as _slugify
+from app.text_utils import truncate as _truncate
 
 __all__ = [
     "AgentRunRequest",
@@ -85,7 +89,6 @@ GRAPH_NODES = {
     "collect_file_changes": "Collect File Changes",
     "agent_review": "Agent Review",
     "route_review": "Route Review",
-    "adjust": "Adjust",
     "human_review": "Human Review",
 }
 
@@ -110,11 +113,10 @@ CTO_ACTIONS = {
     "review_response",
     "collect_files",
     "review",
-    "adjust",
     "human_review",
     "block",
 }
-DEVELOPMENT_GATED_ACTIONS = {"develop", "review_response", "collect_files", "review", "adjust", "human_review"}
+DEVELOPMENT_GATED_ACTIONS = {"develop", "review_response", "collect_files", "review", "human_review"}
 PLAN_REVISION_LIMIT = 1
 POST_DEVELOPMENT_REVISION_LIMIT = 2
 REVIEW_RESPONSE_SEVERITIES = {"medium", "high", "critical"}
@@ -165,17 +167,6 @@ def _ensure_workflow_thread_id(db: Session, work_item: WorkItem) -> str:
         db.commit()
         db.refresh(work_item)
     return work_item.workflow_thread_id
-
-
-def _slugify(value: str) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value.strip().lower()).strip("-")
-    return slug[:48] or "ticket"
-
-
-def _truncate(value: str | None, limit: int = 100_000) -> str | None:
-    if value is None or len(value) <= limit:
-        return value
-    return value[:limit] + "\n...[truncated]"
 
 
 def _agent_timeout() -> int:
@@ -376,12 +367,6 @@ PERMISSION_BLOCK_PATTERNS = (
     re.compile(r"\bno code changes were made\b.*\b(?:permission|blocked|write|edit)\b", re.IGNORECASE | re.DOTALL),
     re.compile(r"\b(?:could not|unable to|can't)\b.*\b(?:edit|write|modify)\b", re.IGNORECASE),
 )
-INTERNAL_REMINDER_PATTERN = re.compile(
-    r"<system-reminder\b[^>]*>.*?</system-reminder>",
-    re.IGNORECASE | re.DOTALL,
-)
-
-
 def _detect_permission_blocked_output(stdout: str, stderr: str) -> str | None:
     text = "\n".join(part for part in [stdout, stderr] if part).strip()
     if not text:
@@ -427,21 +412,6 @@ def _run_subprocess(command: list[str], cwd: str | Path, *, timeout: int | None 
         raise WorkflowError(f"Command not found: {command[0]}") from exc
     except subprocess.TimeoutExpired as exc:
         raise WorkflowError(f"Command timed out after {timeout} seconds: {' '.join(command)}") from exc
-
-
-def _run_shell(command: str, cwd: str | Path, *, timeout: int | None = None) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(
-            command,
-            cwd=str(cwd),
-            shell=True,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise WorkflowError(f"Command timed out after {timeout} seconds: {command}") from exc
 
 
 def _run_git(repo_path: str | Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -677,8 +647,7 @@ Claude Plan:
 
 
 def _clean_agent_text(value: Any) -> str:
-    text = INTERNAL_REMINDER_PATTERN.sub("", str(value))
-    return " ".join(text.strip().split())
+    return clean_visible_text(value)
 
 
 def _clean_error_text(value: Any) -> str:
@@ -705,12 +674,7 @@ def _workflow_failure_message(prefix: str, exc: Exception) -> str:
 
 
 def _as_string_list(value: Any) -> list[str]:
-    if isinstance(value, list):
-        return [cleaned for item in value if (cleaned := _clean_agent_text(item))]
-    if isinstance(value, str) and value.strip():
-        cleaned = _clean_agent_text(value)
-        return [cleaned] if cleaned else []
-    return []
+    return as_string_list(value, cleaner=_clean_agent_text, accept_scalar=True)
 
 
 def _normal_plan(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -954,10 +918,6 @@ def _plan_revision_count(state: WorkflowState) -> int:
         return max(0, int(state.get("plan_revision_count", 0)))
     except (TypeError, ValueError):
         return 0
-
-
-def _plan_revision_limit_reason() -> str:
-    return f"Guardrail stopped planning because the plan revision limit of {PLAN_REVISION_LIMIT} was reached."
 
 
 def _plan_action_override(
@@ -1456,58 +1416,6 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
         agent_run_id=run.id,
     )
     return review
-
-
-def route_after_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any], review: dict[str, Any]) -> bool:
-    questions = _questions_for_human_input(plan, review, _answered_question_keys(db, work_item.id))
-    if not questions:
-        create_graph_event(
-            db,
-            work_item.id,
-            "questions",
-            GRAPH_NODES["questions"],
-            "skipped",
-            "No unanswered user questions; continuing to development",
-            severity=EventSeverity.SUCCESS,
-        )
-        return True
-    body = "Agents need your input before development continues:\n\n" + "\n".join(
-        f"- {question}" for question in questions
-    )
-    create_comment(db, work_item.id, body, author_type=CommentAuthorType.SYSTEM)
-    for question in questions:
-        create_decision(
-            db,
-            work_item.id,
-            question,
-            decision_type=DecisionType.UNRESOLVED_QUESTION,
-            source=DecisionSource.SYSTEM,
-            blocking=True,
-            rationale="Raised during plan review before code changes.",
-        )
-    work_item.status = WorkItemStatus.BLOCKED
-    work_item.current_agent_status = "Development · waiting for your answer"
-    db.commit()
-    create_graph_event(
-        db,
-        work_item.id,
-        "questions",
-        GRAPH_NODES["questions"],
-        "running",
-        "Agents are waiting for your answer in Discussion",
-        severity=EventSeverity.WARNING,
-        payload_json={"questions": questions},
-        current_agent_status="Development · waiting for your answer",
-    )
-    create_event(
-        db,
-        work_item.id,
-        "failed",
-        "Workflow paused for user questions",
-        severity=EventSeverity.WARNING,
-        current_agent_status="Development · waiting for your answer",
-    )
-    return False
 
 
 def run_claude(
@@ -2133,168 +2041,6 @@ def run_codex_review(db: Session, work_item: WorkItem) -> dict[str, Any]:
     return review
 
 
-def route_after_review(db: Session, work_item: WorkItem, review: dict[str, Any]) -> bool:
-    create_graph_event(
-        db,
-        work_item.id,
-        "route_review",
-        GRAPH_NODES["route_review"],
-        "running",
-        "Routing ticket after Codex review",
-        payload_json={"verdict": review.get("verdict")},
-    )
-    blocking_findings = [finding for finding in review["findings"] if bool(finding.get("blocking", False))]
-    db.refresh(work_item)
-
-    if review["verdict"] == "pass" and not blocking_findings:
-        db.execute(
-            update(ReviewFinding)
-            .where(
-                ReviewFinding.work_item_id == work_item.id,
-                ReviewFinding.status == FindingStatus.OPEN,
-                ReviewFinding.blocking.is_(True),
-            )
-            .values(status=FindingStatus.RESOLVED)
-        )
-        work_item.status = WorkItemStatus.HUMAN_REVIEW
-        work_item.current_agent_status = "Human review · Codex passed"
-        db.commit()
-        create_graph_event(
-            db,
-            work_item.id,
-            "route_review",
-            GRAPH_NODES["route_review"],
-            "success",
-            "Review passed; ticket moved to Human Review",
-            severity=EventSeverity.SUCCESS,
-            payload_json={"next_status": WorkItemStatus.HUMAN_REVIEW.value},
-        )
-        create_graph_event(
-            db,
-            work_item.id,
-            "human_review",
-            GRAPH_NODES["human_review"],
-            "running",
-            "Waiting for human approval",
-            payload_json={"next_action": "approve_or_reject"},
-            current_agent_status="Human review · waiting for approval",
-        )
-        create_event(
-            db,
-            work_item.id,
-            "moved_to_human_review",
-            "Moved to Human Review; Codex found no blocking issues",
-            severity=EventSeverity.SUCCESS,
-            current_agent_status="Human review · Codex passed",
-        )
-        return False
-
-    if review["verdict"] == "needs_human":
-        create_decision(
-            db,
-            work_item.id,
-            review["summary"],
-            decision_type=DecisionType.UNRESOLVED_QUESTION,
-            source=DecisionSource.CODEX,
-            blocking=True,
-        )
-        work_item.status = WorkItemStatus.BLOCKED
-        work_item.current_agent_status = "Blocked · needs human input"
-        db.commit()
-        create_graph_event(
-            db,
-            work_item.id,
-            "route_review",
-            GRAPH_NODES["route_review"],
-            "error",
-            "Codex requested human input; ticket blocked",
-            severity=EventSeverity.ERROR,
-            payload_json={"next_status": WorkItemStatus.BLOCKED.value},
-        )
-        create_event(
-            db,
-            work_item.id,
-            "failed",
-            "Blocked; Codex requested human input",
-            severity=EventSeverity.ERROR,
-            current_agent_status="Blocked · needs human input",
-        )
-        return False
-
-    if blocking_findings and work_item.review_round < _post_development_revision_limit(work_item):
-        work_item.review_round += 1
-        work_item.status = WorkItemStatus.IN_DEVELOPMENT
-        work_item.current_agent_status = f"Revision round {work_item.review_round} starting"
-        db.commit()
-        create_graph_event(
-            db,
-            work_item.id,
-            "route_review",
-            GRAPH_NODES["route_review"],
-            "success",
-            f"Routing to revision round {work_item.review_round}",
-            severity=EventSeverity.WARNING,
-            payload_json={"next_status": WorkItemStatus.IN_DEVELOPMENT.value},
-        )
-        create_graph_event(
-            db,
-            work_item.id,
-            "adjust",
-            GRAPH_NODES["adjust"],
-            "running",
-            f"Revision round {work_item.review_round} started",
-            severity=EventSeverity.WARNING,
-            payload_json={"review_round": work_item.review_round},
-        )
-        create_event(
-            db,
-            work_item.id,
-            "revision_started",
-            f"Blocking findings found; starting revision round {work_item.review_round}",
-            severity=EventSeverity.WARNING,
-            current_agent_status=f"Revision round {work_item.review_round} starting",
-        )
-        return True
-
-    if blocking_findings:
-        message = "Blocked; post-development revision cap reached with blocking findings"
-    else:
-        message = "Moved to Human Review with non-blocking review warnings"
-    work_item.status = WorkItemStatus.BLOCKED if blocking_findings else WorkItemStatus.HUMAN_REVIEW
-    work_item.current_agent_status = message
-    db.commit()
-    create_graph_event(
-        db,
-        work_item.id,
-        "route_review",
-        GRAPH_NODES["route_review"],
-        "error" if blocking_findings else "success",
-        message,
-        severity=EventSeverity.ERROR if blocking_findings else EventSeverity.WARNING,
-        payload_json={"next_status": work_item.status.value},
-    )
-    if not blocking_findings:
-        create_graph_event(
-            db,
-            work_item.id,
-            "human_review",
-            GRAPH_NODES["human_review"],
-            "running",
-            "Waiting for human approval with review warnings",
-            severity=EventSeverity.WARNING,
-            current_agent_status="Human review · warnings",
-        )
-    create_event(
-        db,
-        work_item.id,
-        "failed" if blocking_findings else "moved_to_human_review",
-        message,
-        severity=EventSeverity.ERROR if blocking_findings else EventSeverity.WARNING,
-        current_agent_status=message,
-    )
-    return False
-
-
 def _latest_review_has_blocking_findings(review: dict[str, Any] | None) -> bool:
     if not isinstance(review, dict):
         return False
@@ -2685,12 +2431,12 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
                 else:
                     action = "human_review"
                     reason = "Guardrail found development already complete and no blocking findings remain."
-            elif action in {"review_response", "collect_files", "review", "adjust", "human_review"} and not state.get(
+            elif action in {"review_response", "collect_files", "review", "human_review"} and not state.get(
                 "developed"
             ):
                 action = "develop"
                 reason = "Guardrail requires implementation before files, review response, review, or human review."
-            elif action in {"review_response", "review", "adjust", "human_review"} and not state.get("files_collected"):
+            elif action in {"review_response", "review", "human_review"} and not state.get("files_collected"):
                 action = "collect_files"
                 reason = "Guardrail requires changed files to be collected before review."
             elif action == "collect_files":
@@ -2718,19 +2464,6 @@ def guardrails_node(state: WorkflowState) -> WorkflowState:
                 elif work_item.review_round >= _post_development_revision_limit(work_item):
                     action = "block" if _latest_review_has_blocking_findings(state.get("review")) else "human_review"
                     reason = "Guardrail allows no more than two review response passes before CTO final routing."
-            elif action == "adjust":
-                if not state.get("review"):
-                    action = "review"
-                    reason = "Guardrail requires a review before adjustment."
-                elif _review_response_required(work_item, state.get("review")):
-                    action = "review_response"
-                    reason = "Guardrail converts adjustment to a review feedback response pass."
-                elif _latest_review_has_blocking_findings(state.get("review")):
-                    action = "block"
-                    reason = "Guardrail blocked work because blocking findings remain after review response."
-                else:
-                    action = "human_review"
-                    reason = "Guardrail found no findings requiring another response pass."
             elif action == "human_review":
                 if not state.get("review"):
                     action = "review"
@@ -3033,44 +2766,6 @@ def review_response_node(state: WorkflowState) -> WorkflowState:
         }
 
 
-def adjust_node(state: WorkflowState) -> WorkflowState:
-    with SessionLocal() as db:
-        work_item = db.get(WorkItem, state["work_item_id"])
-        if work_item is None:
-            return {**state, "blocked": True, "block_reason": "Work item not found"}
-        if work_item.review_round >= _post_development_revision_limit(work_item):
-            return {**state, "blocked": True, "block_reason": "Post-development revision limit reached"}
-        work_item.review_round += 1
-        work_item.status = WorkItemStatus.IN_DEVELOPMENT
-        work_item.current_agent_status = f"Development · adjustment round {work_item.review_round}"
-        db.commit()
-        create_graph_event(
-            db,
-            work_item.id,
-            "adjust",
-            GRAPH_NODES["adjust"],
-            "running",
-            f"Adjustment round {work_item.review_round} started",
-            severity=EventSeverity.WARNING,
-            payload_json={"review_round": work_item.review_round},
-            current_agent_status=f"Development · adjustment round {work_item.review_round}",
-        )
-        create_event(
-            db,
-            work_item.id,
-            "revision_started",
-            f"Blocking findings found; starting adjustment round {work_item.review_round}",
-            severity=EventSeverity.WARNING,
-            current_agent_status=f"Development · adjustment round {work_item.review_round}",
-        )
-        return {
-            **state,
-            "developed": False,
-            "files_collected": False,
-            "review": {},
-        }
-
-
 def human_review_node(state: WorkflowState) -> WorkflowState:
     with SessionLocal() as db:
         work_item = db.get(WorkItem, state["work_item_id"])
@@ -3142,7 +2837,6 @@ def build_agentic_workflow_graph(checkpointer=None):
     graph.add_node("review_response", review_response_node)
     graph.add_node("collect_files", collect_files_node)
     graph.add_node("review", review_node)
-    graph.add_node("adjust", adjust_node)
     graph.add_node("human_review", human_review_node)
     graph.add_node("block", block_node)
 
@@ -3160,7 +2854,6 @@ def build_agentic_workflow_graph(checkpointer=None):
             "review_response": "review_response",
             "collect_files": "collect_files",
             "review": "review",
-            "adjust": "adjust",
             "human_review": "human_review",
             "block": "block",
         },
@@ -3173,7 +2866,6 @@ def build_agentic_workflow_graph(checkpointer=None):
         "review_response",
         "collect_files",
         "review",
-        "adjust",
     ]:
         graph.add_edge(node, "cto_decide")
     graph.add_edge("ask_user", "cto_decide")
@@ -3419,21 +3111,3 @@ def continue_workflow(work_item_id: int) -> None:
                 severity=EventSeverity.ERROR,
                 current_agent_status="Blocked · workflow resume failed",
             )
-
-
-def reject_and_restart(work_item_id: int, comment: str) -> None:
-    with SessionLocal() as db:
-        work_item = db.get(WorkItem, work_item_id)
-        if work_item is None:
-            return
-        create_comment(db, work_item_id, comment, author_type=CommentAuthorType.HUMAN)
-        create_decision(
-            db,
-            work_item_id,
-            "Human rejected the result and requested revision.",
-            decision_type=DecisionType.HUMAN_OVERRIDE,
-            source=DecisionSource.HUMAN,
-            blocking=True,
-            rationale=comment,
-        )
-    execute_workflow(work_item_id)

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.models import AgentRun, AgentRunStatus, EventSeverity, WorkItem
 from app.services import create_graph_event
+from app.text_utils import truncate as _truncate
 
 
 class WorkflowError(RuntimeError):
@@ -60,12 +61,6 @@ class ClaudeStreamEvent:
     current_agent_status: str | None = None
     result_text: str | None = None
     assistant_text: str | None = None
-
-
-def _truncate(value: str | None, limit: int = 100_000) -> str | None:
-    if value is None or len(value) <= limit:
-        return value
-    return value[:limit] + "\n...[truncated]"
 
 
 def _agent_no_output_timeout() -> float | None:

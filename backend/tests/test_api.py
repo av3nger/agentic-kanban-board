@@ -34,7 +34,7 @@ from app.models import (
     WorkItem,
     WorkItemStatus,
 )
-from app.services import recover_interrupted_workflows
+from app.services import create_event, recover_interrupted_workflows
 from app.workflow import (
     WorkflowPermissionRequired,
     _answered_question_keys,
@@ -1184,6 +1184,26 @@ def test_project_event_stream_replays_events_after_last_event_id(client: TestCli
     payload = response.text
     assert "event: agent_event" in payload
     assert "Ticket created" in payload
+
+
+def test_work_item_event_stream_replays_events_after_last_event_id(client: TestClient) -> None:
+    project = create_project(client)
+    ticket = create_ticket(client, project["id"])
+
+    with SessionLocal() as db:
+        first_event_id = db.query(AgentEvent.id).filter(AgentEvent.work_item_id == ticket["id"]).scalar()
+        create_event(db, ticket["id"], "manual_update", "Second event")
+
+    response = client.get(
+        f"/work-items/{ticket['id']}/events/stream?once=true",
+        headers={"Last-Event-ID": str(first_event_id)},
+    )
+
+    assert response.status_code == 200
+    payload = response.text
+    assert "event: agent_event" in payload
+    assert "Second event" in payload
+    assert "Ticket created" not in payload
 
 
 def test_workflow_metrics_summarize_runs_and_events(client: TestClient) -> None:
