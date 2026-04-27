@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.models import AgentRun, AgentRunStatus, EventSeverity, WorkItem
 from app.services import create_graph_event
 from app.text_utils import truncate as _truncate
+from app.workflow_events import terminal_event_payload
 
 
 class WorkflowError(RuntimeError):
@@ -356,7 +357,7 @@ def _run_streamed_process(
             pending_chunks.clear()
             last_flush = time.monotonic()
             return
-        streams = sorted({stream for stream, _ in pending_chunks})
+        streams = [stream for stream, _ in pending_chunks]
         create_graph_event(
             db,
             work_item.id,
@@ -365,7 +366,7 @@ def _run_streamed_process(
             "output",
             combined[-1200:].strip() or f"{node_label} emitted output",
             agent_run_id=agent_run_id,
-            payload_json={"chunk": combined, "streams": streams},
+            payload_json=terminal_event_payload(chunk=combined, streams=streams),
             current_agent_status=f"{node_label} · streaming output",
         )
         pending_chunks.clear()

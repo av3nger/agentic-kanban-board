@@ -76,6 +76,7 @@ from app.services import (
 from app.text_utils import as_string_list
 from app.text_utils import slugify as _slugify
 from app.text_utils import truncate as _truncate
+from app.workflow_events import emit_artifact_event
 
 __all__ = [
     "AgentRunRequest",
@@ -474,12 +475,8 @@ Claude Plan:
 """.strip()
 
 
-def _clean_agent_text(value: Any) -> str:
-    return clean_visible_text(value)
-
-
 def _clean_error_text(value: Any) -> str:
-    cleaned = _clean_agent_text(value)
+    cleaned = clean_visible_text(value)
     return _truncate(cleaned, 1600) or "Workflow failed"
 
 
@@ -502,15 +499,7 @@ def _workflow_failure_message(prefix: str, exc: Exception) -> str:
 
 
 def _as_string_list(value: Any) -> list[str]:
-    return as_string_list(value, cleaner=_clean_agent_text, accept_scalar=True)
-
-
-def _normal_plan(raw: dict[str, Any] | None) -> dict[str, Any]:
-    return PlanArtifact.from_raw(raw).model_dump()
-
-
-def _normal_plan_review(raw: dict[str, Any] | None) -> dict[str, Any]:
-    return PlanReviewArtifact.from_raw(raw).model_dump()
+    return as_string_list(value, cleaner=clean_visible_text, accept_scalar=True)
 
 
 def _numbered_section(title: str, items: list[str]) -> list[str]:
@@ -561,22 +550,18 @@ def _format_plan_review_for_trace(review: dict[str, Any]) -> str:
 
 def _artifact_item_text(item: Any) -> str:
     if isinstance(item, dict):
-        title = _clean_agent_text(item.get("title") or item.get("summary") or item.get("type") or "Item")
-        detail = _clean_agent_text(
+        title = clean_visible_text(item.get("title") or item.get("summary") or item.get("type") or "Item")
+        detail = clean_visible_text(
             item.get("description") or item.get("rationale") or item.get("suggested_fix") or ""
         )
         return f"{title}: {detail}" if detail else title
-    return _clean_agent_text(item)
+    return clean_visible_text(item)
 
 
 def _artifact_item_list(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return [text for item in value if (text := _artifact_item_text(item))]
-
-
-def _normal_implementation_artifact(raw: dict[str, Any] | None) -> dict[str, Any]:
-    return ImplementationArtifact.from_raw(raw).model_dump()
 
 
 def _format_implementation_for_trace(artifact: dict[str, Any]) -> str:
@@ -607,35 +592,6 @@ def _format_implementation_review_for_trace(review: dict[str, Any]) -> str:
         if section:
             sections.extend(["", *section])
     return "\n".join(sections)
-
-
-def _emit_trace_artifact(
-    db: Session,
-    work_item: WorkItem,
-    *,
-    node_id: str,
-    run_id: int,
-    artifact_type: str,
-    artifact: dict[str, Any],
-    chunk: str,
-    message: str,
-) -> None:
-    create_graph_event(
-        db,
-        work_item.id,
-        node_id,
-        GRAPH_NODES[node_id],
-        "output",
-        message,
-        agent_run_id=run_id,
-        payload_json={
-            "display": "artifact",
-            "artifact_type": artifact_type,
-            "artifact": artifact,
-            "chunk": chunk,
-            "streams": ["summary"],
-        },
-    )
 
 
 def _normalized_question_key(question: Any) -> str:
@@ -681,9 +637,9 @@ def _questions_for_human_input(
     answered_question_keys: set[str] | None = None,
 ) -> list[str]:
     questions = [*plan.get("questions_for_user", []), *review.get("questions_for_user", [])]
-    questions = [cleaned for question in questions if (cleaned := _clean_agent_text(question))]
+    questions = [cleaned for question in questions if (cleaned := clean_visible_text(question))]
     if not questions and review.get("verdict") in {"needs_user", "unsafe"}:
-        summary = _clean_agent_text(
+        summary = clean_visible_text(
             review.get("summary") or "Codex marked the plan as unsafe or needing user input."
         )
         questions = [summary] if summary else []
@@ -949,7 +905,7 @@ def run_claude_plan(
 
     if _fake_agents_enabled():
         questions = _as_string_list(os.getenv("AGENTIC_FAKE_PLAN_QUESTIONS"))
-        plan = _normal_plan(
+        plan = PlanArtifact.from_raw(
             {
                 "summary": "Fake Claude plan prepared.",
                 "steps": ["Implement the approved brief", "Run configured checks"],
@@ -959,7 +915,7 @@ def run_claude_plan(
                 "risks": [],
                 "test_plan": ["Run relevant repository checks if safe and available."],
             }
-        )
+        ).model_dump()
         create_graph_event(
             db,
             work_item.id,
@@ -1075,20 +1031,21 @@ def run_claude_plan(
     if output_json.get("parsed") is None:
         _fail_run(db, run, "Claude planning did not return parseable JSON", output_json)
         raise WorkflowError("Claude planning did not return parseable JSON")
-    plan = _normal_plan(output_json.get("parsed"))
+    plan = PlanArtifact.from_raw(output_json.get("parsed")).model_dump()
     output_json["normalized"] = plan
     if not _plan_is_actionable(plan) and not _plan_has_questions(plan):
         _fail_run(db, run, "Claude planning returned a non-actionable plan", output_json)
         raise WorkflowError("Claude planning returned a non-actionable plan")
     _complete_run(db, run, output_json)
-    _emit_trace_artifact(
+    emit_artifact_event(
         db,
         work_item,
         node_id="claude_plan",
+        node_label=GRAPH_NODES["claude_plan"],
         run_id=run.id,
         artifact_type="plan",
         artifact=plan,
-        chunk=_format_plan_for_trace(plan),
+        text=_format_plan_for_trace(plan),
         message=plan["summary"],
     )
     create_graph_event(
@@ -1119,7 +1076,7 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
     )
 
     if _fake_agents_enabled():
-        review = _normal_plan_review(
+        review = PlanReviewArtifact.from_raw(
             {
                 "verdict": os.getenv("AGENTIC_FAKE_PLAN_VERDICT", "ok"),
                 "summary": "Fake Codex plan review completed.",
@@ -1127,7 +1084,7 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
                 "risks": [],
                 "recommendations": [],
             }
-        )
+        ).model_dump()
         create_graph_event(
             db,
             work_item.id,
@@ -1189,17 +1146,18 @@ def run_codex_plan_review(db: Session, work_item: WorkItem, plan: dict[str, Any]
     if output_json.get("parsed") is None:
         _fail_run(db, run, "Codex plan review did not return parseable JSON", output_json)
         raise WorkflowError("Codex plan review did not return parseable JSON")
-    review = _normal_plan_review(output_json.get("parsed"))
+    review = PlanReviewArtifact.from_raw(output_json.get("parsed")).model_dump()
     output_json["normalized"] = review
     _complete_run(db, run, output_json)
-    _emit_trace_artifact(
+    emit_artifact_event(
         db,
         work_item,
         node_id="codex_plan_review",
+        node_label=GRAPH_NODES["codex_plan_review"],
         run_id=run.id,
         artifact_type="plan_review",
         artifact=review,
-        chunk=_format_plan_review_for_trace(review),
+        text=_format_plan_review_for_trace(review),
         message=f"Plan review: {review['verdict']}",
     )
     create_graph_event(
@@ -1361,15 +1319,18 @@ def run_claude(
 
     _complete_run(db, run, output_json)
     parsed = output_json.get("parsed") or {}
-    implementation_artifact = _normal_implementation_artifact(parsed if isinstance(parsed, dict) else None)
-    _emit_trace_artifact(
+    implementation_artifact = ImplementationArtifact.from_raw(
+        parsed if isinstance(parsed, dict) else None
+    ).model_dump()
+    emit_artifact_event(
         db,
         work_item,
         node_id=node_id,
+        node_label=node_label,
         run_id=run.id,
         artifact_type="implementation",
         artifact=implementation_artifact,
-        chunk=_format_implementation_for_trace(implementation_artifact),
+        text=_format_implementation_for_trace(implementation_artifact),
         message=implementation_artifact["summary"],
     )
     for decision in parsed.get("decisions", []) if isinstance(parsed, dict) else []:
@@ -1634,10 +1595,6 @@ Diff:
 """.strip()
 
 
-def _normal_review(raw: dict[str, Any] | None) -> dict[str, Any]:
-    return ImplementationReviewArtifact.from_raw(raw).model_dump()
-
-
 def _normal_finding_severity(value: str | None) -> FindingSeverity:
     try:
         return FindingSeverity(value or FindingSeverity.MEDIUM.value)
@@ -1730,17 +1687,18 @@ def run_codex_review(db: Session, work_item: WorkItem) -> dict[str, Any]:
             raise WorkflowError((result.stderr or result.stdout or "Codex command failed").strip())
         raw_review = output_json.get("parsed")
 
-    review = _normal_review(raw_review)
+    review = ImplementationReviewArtifact.from_raw(raw_review).model_dump()
     output_json["normalized"] = review
     _complete_run(db, run, output_json)
-    _emit_trace_artifact(
+    emit_artifact_event(
         db,
         work_item,
         node_id="agent_review",
+        node_label=GRAPH_NODES["agent_review"],
         run_id=run.id,
         artifact_type="implementation_review",
         artifact=review,
-        chunk=_format_implementation_review_for_trace(review),
+        text=_format_implementation_review_for_trace(review),
         message=f"Review: {review['verdict']}",
     )
     db.execute(
