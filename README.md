@@ -1,7 +1,5 @@
 # Agentic Project Board MVP
 
-Local single-user project board built from `agentic_project_board_frd.md`.
-
 ## What Is Included
 
 - FastAPI backend with SQLAlchemy models for projects, work items, comments, events, runs, findings, decisions, tests, and file changes.
