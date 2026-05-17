@@ -30,4 +30,8 @@ def as_string_list(
         return []
 
     clean = cleaner or (lambda item: str(item).strip())
-    return [cleaned for item in items if (cleaned := clean(item))]
+    return [
+        cleaned
+        for item in items
+        if item is not None and (cleaned := clean(item))
+    ]
